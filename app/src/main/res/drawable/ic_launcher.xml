@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#0B1626" android:pathData="M0,0h108v108h-108z" />
+    <!-- spettro stilizzato -->
+    <path
+        android:fillColor="#19D3F3"
+        android:pathData="M14,86 L14,70 L26,64 L34,74 L44,40 L52,60 L60,26 L68,58 L78,48 L86,66 L94,62 L94,86 Z" />
+    <path
+        android:strokeColor="#FFB020"
+        android:strokeWidth="3"
+        android:pathData="M14,92 L94,92" />
+</vector>

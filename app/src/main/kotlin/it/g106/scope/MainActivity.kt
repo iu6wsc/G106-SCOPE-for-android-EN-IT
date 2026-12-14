@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -63,6 +65,15 @@ class MainActivity : Activity() {
     private var reconnectWanted = false
     private var lastError: String? = null
     private var baudText = ""
+    private var lastStats: g106.core.RadioStats? = null
+
+    // log diagnostico (solo thread UI)
+    private val logLines = java.util.ArrayDeque<String>()
+    private val logTime = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private var logView: TextView? = null
+    private var logScroll: ScrollView? = null
+    private var logDialog: AlertDialog? = null
+    private val logFile by lazy { File(getExternalFilesDir(null) ?: filesDir, "g106-scope.log") }
 
     // viste
     private lateinit var scope: ScopeView
@@ -73,6 +84,8 @@ class MainActivity : Activity() {
     private lateinit var stepSpinner: Spinner
     private lateinit var meterView: TextView
     private lateinit var msgView: TextView
+    private lateinit var statsView: TextView
+    private lateinit var hintView: TextView
     private lateinit var controlsBtn: Button
     private lateinit var journalBtn: Button
     private lateinit var rxBtn: Button
@@ -109,7 +122,31 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbReceiver, f, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(usbReceiver, f)
         setStatus("Non connesso")
+        try { if (logFile.length() > MAX_LOG_FILE) logFile.delete() } catch (_: Exception) {}
+        log("Avvio app (Android ${Build.VERSION.SDK_INT})")
+        handleIntent(intent)
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** Avviata (o riportata in primo piano) dal collegamento di un adattatore USB: si segnala soltanto, la connessione la conferma l'utente. */
+    private fun handleIntent(i: Intent?) {
+        if (i?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+        val d = deviceExtra(i)
+        log("Adattatore USB collegato: ${d?.let { describeDevice(it) } ?: "?"}")
+        showMessage("Adattatore USB rilevato. Premi «Connetti».", false)
+    }
+
+    private fun deviceExtra(i: Intent): UsbDevice? =
+        if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        else @Suppress("DEPRECATION") i.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+
+    private fun describeDevice(d: UsbDevice) =
+        "%s VID:PID=%04X:%04X %s".format(Locale.US, d.deviceName, d.vendorId, d.productId, d.productName ?: "")
 
     override fun onStart() {
         super.onStart()
@@ -123,7 +160,7 @@ class MainActivity : Activity() {
         ui.removeCallbacks(loop)
         // L'app in background non deve lasciare la radio con il panorama attivo: chiude il collegamento
         // (invia ZA12;ZP0 e ripristina il baud) e lo riapre al ritorno in primo piano.
-        if (link != null) { reconnectWanted = true; link?.stopLink() }
+        if (link != null) { log("App in background: chiudo il collegamento e lo riapro al ritorno"); reconnectWanted = true; link?.stopLink() }
         super.onStop()
     }
 
@@ -145,16 +182,14 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
-        // riga 1: connessione + stato + dialoghi
+        // riga 1: connessione + stato + log
         connectBtn = btn("Connetti") { if (link == null) { reconnectWanted = false; connect() } else disconnect() }
         badge = TextView(this).apply { setTextColor(Color.rgb(140, 160, 190)); textSize = 13f; gravity = Gravity.CENTER_VERTICAL }
-        controlsBtn = btn("Controlli") { showControls() }
-        journalBtn = btn("Giornale FT8") { showJournal() }
         root.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             addView(connectBtn)
             addView(badge, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = px(8) })
-            addView(controlsBtn); addView(journalBtn)
+            addView(btn("Log") { showLog() })
         })
 
         // riga 2: frequenza + modo
@@ -176,23 +211,38 @@ class MainActivity : Activity() {
             addView(modeSpinner)
         })
 
-        // riga 3: passo, -, +, S-meter, RX/STOP, TX
+        // riga 3: passo, -, +, S-meter
         stepSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, steps.map { "$it Hz" })
             setSelection(steps.indexOf(prefs.getInt("step", 100)).coerceAtLeast(0))
             onItemSelectedListener = onSelected { prefs.edit().putInt("step", steps[it]).apply() }
         }
         meterView = TextView(this).apply { setTextColor(Color.rgb(140, 160, 190)); textSize = 13f; gravity = Gravity.CENTER }
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(btn("−") { nudge(-1) }); addView(stepSpinner); addView(btn("+") { nudge(1) })
+            addView(meterView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        })
+
+        // riga 4: Controlli, Giornale, RX/STOP, TX (pesi uguali: in verticale non si tagliano)
+        controlsBtn = btn("Controlli") { showControls() }
+        journalBtn = btn("Giornale FT8") { showJournal() }
         rxBtn = btn("RX/STOP") { link?.action(Controls.ACTION_RX_STOP) }
         txBtn = btn("TX") { toast("Tieni premuto TX per trasmettere") }.apply {
             setOnLongClickListener { link?.action(Controls.ACTION_TX); true }
         }
         root.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(btn("−") { nudge(-1) }); addView(stepSpinner); addView(btn("+") { nudge(1) })
-            addView(meterView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(rxBtn); addView(txBtn)
+            for (b in listOf(controlsBtn, journalBtn, rxBtn, txBtn)) {
+                b.textSize = 12f
+                addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
         })
+
+        // statistiche di collegamento e suggerimento del cursore
+        statsView = TextView(this).apply { textSize = 11f; typeface = Typeface.MONOSPACE; setTextColor(Color.rgb(110, 130, 160)) }
+        hintView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(25, 211, 243)) }
+        root.addView(statsView); root.addView(hintView)
 
         // waterfall/spettro
         scope = ScopeView(this, model).apply {
@@ -201,7 +251,7 @@ class MainActivity : Activity() {
             ceiling = prefs.getFloat("ceiling", Spectrum.DEFAULT_CEILING.toFloat()).toDouble()
             stepHz = { steps[stepSpinner.selectedItemPosition.coerceAtLeast(0)] }
             onTune = { tuneTo(it) }
-            onHint = { h -> if (h != null) showMessage(h, false) else if (msgView.text.endsWith("sintonizzare")) msgView.text = "" }
+            onHint = { h -> hintView.text = h ?: "" }
         }
         root.addView(scope, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
@@ -256,9 +306,60 @@ class MainActivity : Activity() {
 
     private fun toast(s: String) = android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()
 
-    private fun showMessage(text: String, warn: Boolean) {
+    /** [sticky]: il messaggio non scompare da solo (errori di collegamento). */
+    private fun showMessage(text: String, warn: Boolean, sticky: Boolean = false) {
         msgView.setTextColor(if (warn) Color.rgb(255, 176, 32) else Color.rgb(140, 160, 190))
-        msgView.text = text; msgAt = monotonic()
+        msgView.text = text; msgAt = if (sticky) 0.0 else monotonic()
+    }
+
+    // ------------------------------------------------------------------ log diagnostico
+    private fun log(text: String) {
+        val line = "${logTime.format(Date())} $text"
+        logLines.addLast(line)
+        while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
+        try { logFile.appendText(line + "\n") } catch (_: Exception) {}
+        if (logView != null) renderLog()
+    }
+
+    private fun renderLog() {
+        val tv = logView ?: return
+        tv.text = logLines.joinToString("\n")
+        logScroll?.let { sv -> sv.post { sv.fullScroll(View.FOCUS_DOWN) } }
+    }
+
+    private fun showLog() {
+        val tv = TextView(this).apply {
+            typeface = Typeface.MONOSPACE; textSize = 11f; setTextIsSelectable(true); setPadding(px(12), px(8), px(12), px(8))
+        }
+        val sv = ScrollView(this).apply { addView(tv) }
+        logView = tv; logScroll = sv
+        logDialog = AlertDialog.Builder(this).setTitle("Log (file: ${logFile.name})").setView(sv)
+            .setPositiveButton("Chiudi", null)
+            .setNegativeButton("Svuota") { _, _ -> logLines.clear() }
+            .setNeutralButton("Copia") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("G106 Scope log", logLines.joinToString("\n")))
+                toast("Log copiato negli appunti")
+            }.create().apply { setOnDismissListener { logDialog = null; logView = null; logScroll = null }; show() }
+        renderLog()
+    }
+
+    private var sAt = 0.0
+    private var sFrames = 0L
+    private var sBytes = 0L
+
+    private fun refreshStats(now: Double) {
+        val l = link
+        if (l == null) { statsView.text = ""; sAt = 0.0; return }
+        if (now - sAt < 1.0) return
+        val st = l.stats(); lastStats = st
+        if (sAt > 0) {
+            val dt = now - sAt
+            statsView.text = "RX %.0f quadri/s · %.1f kB/s · scartati %d · ignorati %d · resync %d · %d baud".format(
+                Locale.US, (st.frames - sFrames) / dt, (st.bytesIn - sBytes) / dt / 1000.0,
+                st.badPackets, st.ignored, st.resyncs, st.baud)
+        }
+        sAt = now; sFrames = st.frames; sBytes = st.bytesIn
     }
 
     private fun setStatus(text: String) { badge.text = text }
@@ -303,7 +404,7 @@ class MainActivity : Activity() {
     private val loop = object : Runnable {
         override fun run() {
             val now = monotonic()
-            link?.frame()?.let { model.onFrame(it, now) }
+            link?.frame()?.let { if (!model.connected) model.onConnected(now); model.onFrame(it, now) }   // dati validi = collegamento attivo
             model.tick(now)
             model.dueTune(now)?.let { link?.tune(it) }
             if (now - uiAt >= 0.1) { uiAt = now; refreshUi(now) }
@@ -323,6 +424,7 @@ class MainActivity : Activity() {
         }
         if (msgAt > 0 && now - msgAt > 12) { msgView.text = ""; msgAt = 0.0 }
         if (controlsDialog != null) refreshControls(now)
+        refreshStats(now)
         enableControls()
     }
 
@@ -331,13 +433,14 @@ class MainActivity : Activity() {
         override fun onReceive(ctx: Context, intent: Intent) {
             when (intent.action) {
                 ACTION_USB_PERMISSION ->
-                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connect()
-                    else showMessage("Permesso USB negato.", true)
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) { log("Permesso USB concesso"); connect() }
+                    else { log("Permesso USB negato"); showMessage("Permesso USB negato.", true) }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val gone = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
                     else @Suppress("DEPRECATION") intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    log("USB scollegato: ${gone?.let { describeDevice(it) } ?: "?"}")
                     if (gone != null && gone.deviceName == device?.deviceName && link != null) {
-                        showMessage("Cavo USB scollegato.", true); reconnectWanted = false; link?.stopLink()
+                        showMessage("Cavo USB scollegato.", true, sticky = true); reconnectWanted = false; link?.stopLink()
                     }
                 }
             }
@@ -362,7 +465,9 @@ class MainActivity : Activity() {
         val driver = findDriver(usb)
         if (driver == null) { setStatus("Nessun adattatore USB"); showMessage("Nessun cavo USB seriale trovato: collegare la G106 con cavo OTG.", true); return }
         val dev = driver.device
+        log("Dispositivo: ${describeDevice(dev)} · driver ${driver.javaClass.simpleName} · porte ${driver.ports.size}")
         if (!usb.hasPermission(dev)) {
+            log("Richiedo il permesso USB")
             val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_USB_PERMISSION).setPackage(packageName), PendingIntent.FLAG_MUTABLE)
             setStatus("Richiesta permesso USB…"); usb.requestPermission(dev, pi); return
         }
@@ -371,7 +476,8 @@ class MainActivity : Activity() {
         val port = driver.ports.firstOrNull()
         if (port == null) { conn.close(); showMessage("Il dispositivo USB non espone porte seriali.", true); return }
         device = dev; lastError = null; baudText = ""
-        model.history.clear()
+        model.history.clear(); msgView.text = ""; sAt = 0.0
+        log("Apro la porta a $BASE_BAUD baud")
         lateinit var l: RadioLink
         l = RadioLink(BASE_BAUD, { UsbSerialLink(port, conn, BASE_BAUD) }) { e -> ui.post { onEvent(l, e) } }
         link = l
@@ -385,20 +491,31 @@ class MainActivity : Activity() {
         if (src !== link) return
         val now = monotonic()
         when (e) {
-            is RadioEvent.Status -> setStatus(e.text)
-            is RadioEvent.Warning -> showMessage(e.text, true)
-            is RadioEvent.Error -> { lastError = e.text; showMessage(e.text, true) }
-            is RadioEvent.Baud -> { baudText = " · ${e.baud} baud"; if (model.connected) setStatus("Connesso$baudText") }
-            is RadioEvent.Connected -> { if (!model.connected) model.onConnected(now); setStatus("Connesso$baudText") }
+            is RadioEvent.Status -> { setStatus(e.text); log(e.text) }
+            is RadioEvent.Warning -> { showMessage(e.text, true); log("AVVISO: ${e.text}") }
+            is RadioEvent.Diag -> log(e.text)
+            is RadioEvent.Error -> {
+                // motivo esatto della disconnessione: prima riga a schermo (fissa), testo completo nel Log
+                lastError = e.text
+                showMessage("${e.text.lineSequence().first()} (dettagli: pulsante Log)", true, sticky = true)
+                log("ERRORE: ${e.text}")
+            }
+            is RadioEvent.Baud -> { baudText = " · ${e.baud} baud"; if (model.connected) setStatus("Connesso$baudText"); log("Velocita' del collegamento: ${e.baud} baud") }
+            is RadioEvent.Connected -> {
+                if (!model.connected) { model.onConnected(now); log("Panorama attivo (max ${e.maxFps} quadri/s)") }
+                setStatus("Connesso$baudText")
+            }
             is RadioEvent.Radio -> model.onRadio(e.frequency, e.mode, e.flags, now)
             is RadioEvent.Settings -> model.onSettings(e.values)
             is RadioEvent.Text -> { texts[e.ident] = e.text; textEdits[e.ident]?.let { if (!it.hasFocus()) it.setText(e.text) } }
             is RadioEvent.Ack -> {}
-            is RadioEvent.JournalDone -> { model.journalBusy = false; journalResult(e.message, false) }
-            is RadioEvent.JournalError -> { model.journalBusy = false; journalResult(e.message, true) }
+            is RadioEvent.JournalDone -> { model.journalBusy = false; log("Giornale: ${e.message}"); journalResult(e.message, false) }
+            is RadioEvent.JournalError -> { model.journalBusy = false; log("Giornale, errore: ${e.message}"); journalResult(e.message, true) }
             RadioEvent.Closed -> {
+                lastStats = src.stats()
                 link = null; model.onClosed()
-                setStatus(lastError?.let { "Disconnesso" } ?: "Non connesso")
+                setStatus(if (lastError != null) "Disconnesso" else "Non connesso")
+                log("Collegamento chiuso" + lastStats?.let { " · rx ${it.bytesIn} B, quadri ${it.frames}, ignorate ${it.ignored}, scartati ${it.badPackets}, resync ${it.resyncs}" }.orEmpty())
                 controlsDialog?.dismiss(); journalDialog?.dismiss()
                 if (reconnectWanted && started) { reconnectWanted = false; connect() }
             }
@@ -606,5 +723,7 @@ class MainActivity : Activity() {
         const val ACTION_USB_PERMISSION = "it.g106.scope.USB_PERMISSION"
         const val BASE_BAUD = RadioLink.BASE_BAUD
         const val REQ_EXPORT = 1
+        const val MAX_LOG_LINES = 400
+        const val MAX_LOG_FILE = 300_000L
     }
 }

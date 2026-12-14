@@ -90,6 +90,39 @@ class RadioLinkTest {
         } finally { s.stop() }
     }
 
+    @Test fun noisyStreamKeepsSession() {
+        // Risposte malformate (campi vuoti, esadecimale dispari...) e pacchetti troncati NON devono chiudere la sessione.
+        val s = Session(FakeRadio(noise = true))
+        try {
+            s.collect(10) { it is RadioEvent.Settings }
+            var frames = 0
+            s.waitFor(5) { if (s.link.frame() != null) frames++; frames >= 40 }
+            assertTrue("quadri ricevuti: $frames", frames >= 40)
+            Thread.sleep(500)
+            assertTrue(s.link.isAlive)
+            val st = s.link.stats()
+            assertTrue(st.ignored > 0); assertTrue(st.frames > 40); assertTrue(st.badPackets > 0)
+            assertTrue(s.events.none { it is RadioEvent.Error })
+            assertTrue(s.events.any { it is RadioEvent.Diag })
+        } finally { s.stop() }
+    }
+
+    @Test fun stalledStreamIsResynchronizedBeforeGivingUp() {
+        val s = Session(FakeRadio())
+        try {
+            s.collect { it is RadioEvent.Settings }
+            assertTrue(s.waitFor(3) { s.link.frame() != null })
+            s.radio.stall = true
+            val got = s.collect(6) { it is RadioEvent.Diag && it.text.contains("parser azzerato") }
+            assertTrue(got.none { it is RadioEvent.Error })
+            Thread.sleep(800)
+            s.radio.stall = false
+            s.link.frame()
+            assertTrue("il flusso deve riprendere dopo lo stallo", s.waitFor(4) { s.link.frame() != null })
+            assertTrue(s.link.isAlive); assertTrue(s.link.stats().resyncs >= 1)
+        } finally { s.stop() }
+    }
+
     @Test fun silentRadioReportsError() {
         val silent = object : SerialLink {
             override var baudRate = 57600

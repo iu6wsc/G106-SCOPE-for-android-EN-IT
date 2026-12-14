@@ -16,8 +16,16 @@ sealed interface RadioEvent {
     data class Ack(val command: String, val ident: Int) : RadioEvent
     data class JournalDone(val message: String) : RadioEvent
     data class JournalError(val message: String) : RadioEvent
+    /** Informazione diagnostica non fatale (risposta scartata, risincronizzazione...). */
+    data class Diag(val text: String) : RadioEvent
     object Closed : RadioEvent
 }
+
+/** Contatori del collegamento (lettura thread-safe da qualunque thread; servono solo a diagnosticare). */
+data class RadioStats(
+    val bytesIn: Long, val frames: Long, val texts: Long, val ignored: Long,
+    val badPackets: Int, val incompleteFrames: Int, val resyncs: Int, val baud: Int,
+)
 
 enum class JournalAction { SYNC, DOWNLOAD, CLEAR }
 
@@ -46,6 +54,16 @@ class RadioLink(
     private var linkBaud = baud
     private var fastRequested = false
 
+    // contatori (scritti solo dal thread worker)
+    @Volatile private var bytesIn = 0L
+    @Volatile private var frameCount = 0L
+    @Volatile private var textCount = 0L
+    @Volatile private var ignoredCount = 0L
+    @Volatile private var resyncCount = 0
+    @Volatile private var badAccum = 0
+    @Volatile private var incAccum = 0
+    @Volatile private var curParser: Parser? = null
+
     init { isDaemon = true }
 
     // ------------------------------------------------ API thread-safe per la UI
@@ -61,10 +79,37 @@ class RadioLink(
     fun requestJournal(job: JournalJob): Boolean = journalJobs.offer(job)
     fun frame(): SpectrumFrame? = synchronized(lock) { latestFrame.also { latestFrame = null } }
     fun stopLink() = stopFlag.set(true)
+    fun stats(): RadioStats {
+        val p = curParser
+        return RadioStats(bytesIn, frameCount, textCount, ignoredCount,
+            badAccum + (p?.badPackets ?: 0), incAccum + (p?.incompleteFrames ?: 0), resyncCount, linkBaud)
+    }
     val stopping get() = stopFlag.get()
 
     // ------------------------------------------------ interno
     private fun emit(e: RadioEvent) = listener(e)
+
+    /** Nuovo parser (dopo journal / risincronizzazione) conservando i contatori cumulativi. */
+    private fun freshParser(old: Parser?): Parser {
+        if (old != null) { badAccum += old.badPackets; incAccum += old.incompleteFrames }
+        return Parser().also { curParser = it }
+    }
+
+    /** Testo completo dell'errore: causa esatta (classe + messaggio), contatori e primi frame dello stack. */
+    private fun describe(e: Throwable): String {
+        val head = if (e is RadioException) (e.message ?: "errore") else "${e.javaClass.simpleName}: ${e.message}"
+        val cause = e.cause?.let { " [causa: ${it.javaClass.simpleName}: ${it.message}]" } ?: ""
+        val where = if (e is RadioException) "" else
+            e.stackTrace.take(4).joinToString("") { "\n   at ${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})" }
+        val st = stats()
+        return "$head$cause\n[rx ${st.bytesIn} B, quadri ${st.frames}, risposte ${st.texts}, ignorate ${st.ignored}, " +
+            "pacchetti scartati ${st.badPackets}, risincronizzazioni ${st.resyncs}, ${st.baud} baud]$where"
+    }
+
+    private fun ignored(what: String, why: String) {
+        val n = ++ignoredCount
+        if (n <= 10 || n % 50 == 0L) emit(RadioEvent.Diag("Risposta malformata ignorata (#$n): '${what.take(60)}' ($why)"))
+    }
 
     private fun exchange(c: SerialLink, command: ByteArray, replies: Set<String>, timeout: Double,
                          retry: Double? = null, parser: Parser = Parser()): String? {
@@ -162,7 +207,7 @@ class RadioLink(
             negotiateSpeed(link)
             if (!stopFlag.get()) mainLoop(link)
         } catch (e: Exception) {
-            emit(RadioEvent.Error(e.message ?: e.toString()))
+            emit(RadioEvent.Error(describe(e)))
         } finally {
             link?.let { shutdownLink(it) }
             emit(RadioEvent.Closed)
@@ -170,13 +215,13 @@ class RadioLink(
     }
 
     private fun mainLoop(c: SerialLink) {
-        var parser = Parser()
+        var parser = freshParser(null)
         c.write("ZP;ZQ;")
         var started = false; var gotStatus = false; var controls = false
         var version = 2
         val openedAt = monotonic()
         var lastReply = openedAt; var lastQuery = openedAt; var lastValues = openedAt
-        var lastKeepalive = 0.0
+        var lastKeepalive = 0.0; var lastResync = openedAt
         var flags = 0
         emit(RadioEvent.Status("Verifica firmware…"))
         while (!stopFlag.get()) {
@@ -191,9 +236,9 @@ class RadioLink(
                     if (stopFlag.get()) break
                     negotiateSpeed(c)
                     if (stopFlag.get()) break
-                    parser = Parser()
+                    parser = freshParser(parser)
                     c.write("ZP$version;ZQ;")
-                    val t = monotonic(); lastQuery = t; lastReply = t; lastKeepalive = t
+                    val t = monotonic(); lastQuery = t; lastReply = t; lastKeepalive = t; lastResync = t
                     continue
                 }
                 val toSend = synchronized(lock) { LinkedHashMap(pending).also { pending.clear() } }
@@ -206,69 +251,102 @@ class RadioLink(
             }
             if (now - lastQuery >= 0.3) { c.write(if (started) "ZQ;" else "ZP;ZQ;"); lastQuery = now }
             val data = c.read(4096)
-            if (data.isNotEmpty()) for (event in parser.feed(data)) {
-                lastReply = monotonic()
-                if (event is FrameEvent) {
-                    flags = event.frame.flags
-                    synchronized(lock) { latestFrame = event.frame }
-                    continue
-                }
-                val text = (event as TextEvent).text
-                when {
-                    text.startsWith("ZP") && "," in text -> {
-                        val fields = text.substring(2).split(",")
-                        if (fields.size != 4 || fields[1] != "512" || fields[2] != "48000")
-                            throw RadioException("Protocollo panorama incompatibile")
-                        if (!started) { started = true; c.write("ZP2;"); lastKeepalive = now }
-                        emit(RadioEvent.Connected(fields[3].toInt()))
+            if (data.isNotEmpty()) {
+                bytesIn += data.size
+                for (event in parser.feed(data)) {
+                    lastReply = monotonic()
+                    if (event is FrameEvent) {
+                        frameCount++
+                        flags = event.frame.flags
+                        gotStatus = true          // ogni quadro porta frequenza, modo e flag
+                        synchronized(lock) { latestFrame = event.frame }
+                        continue
                     }
-                    text == "ZP2" -> if (!controls) { controls = true; c.write("ZP;ZV;ZT0;ZT1;ZT2;ZT3;ZT4;ZT5;ZT6;") }
-                    text == "?" && started && version == 2 && !controls -> {
-                        version = 1
-                        c.write("ZP1;")
-                        emit(RadioEvent.Warning("Firmware vecchio: disponibili panorama e frequenza. Per il controllo completo installare PC CONTROL."))
-                    }
-                    text.startsWith("ZQ") -> {
-                        val f = text.substring(2).split(",")
-                        if (f.size == 3) {
-                            val hz = f[0].toInt(); val mode = f[1].toInt(); val nf = f[2].toInt()
-                            if (hz in Protocol.DIAL_MIN..Protocol.DIAL_MAX && mode in Protocol.MODES.indices) {
-                                flags = nf; gotStatus = true
-                                emit(RadioEvent.Radio(hz, mode, flags))
+                    textCount++
+                    val text = (event as TextEvent).text
+                    try {
+                        when {
+                            text.startsWith("ZP") && "," in text -> {
+                                val fields = text.substring(2).split(",")
+                                val numeric = fields.size == 4 && fields.all { f -> f.isNotEmpty() && f.all { it in '0'..'9' } }
+                                if (!numeric) ignored(text, "formato ZP non valido")
+                                else if (fields[1] != "512" || fields[2] != "48000") {
+                                    // incompatibile solo se la risposta e' ben formata e arriva al primo contatto
+                                    if (!started) throw RadioException("Protocollo panorama incompatibile ($text)")
+                                    ignored(text, "parametri panorama diversi")
+                                } else {
+                                    if (!started) { started = true; c.write("ZP2;"); lastKeepalive = now }
+                                    emit(RadioEvent.Connected(fields[3].toInt()))
+                                }
                             }
+                            text == "ZP2" -> if (!controls) { controls = true; c.write("ZP;ZV;ZT0;ZT1;ZT2;ZT3;ZT4;ZT5;ZT6;") }
+                            text == "?" && started && version == 2 && !controls -> {
+                                version = 1
+                                c.write("ZP1;")
+                                emit(RadioEvent.Warning("Firmware vecchio: disponibili panorama e frequenza. Per il controllo completo installare PC CONTROL."))
+                            }
+                            text.startsWith("ZQ") -> {
+                                val f = text.substring(2).split(",")
+                                if (f.size == 3) {
+                                    val hz = f[0].toInt(); val mode = f[1].toInt(); val nf = f[2].toInt()
+                                    if (hz in Protocol.DIAL_MIN..Protocol.DIAL_MAX && mode in Protocol.MODES.indices) {
+                                        flags = nf; gotStatus = true
+                                        emit(RadioEvent.Radio(hz, mode, flags))
+                                    }
+                                }
+                            }
+                            text.startsWith("ZV1,") -> {
+                                val v = text.substring(4).split(",").map { it.toInt() }
+                                if (v.size == Controls.VALUE_COUNT) emit(RadioEvent.Settings(v))
+                            }
+                            text.startsWith("ZT") && "," in text -> {
+                                val (ident, hex) = text.substring(2).split(",", limit = 2)
+                                if (hex.length % 2 != 0) throw IllegalArgumentException("esadecimale dispari")
+                                val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+                                emit(RadioEvent.Text(ident.toInt(), String(bytes, Charsets.US_ASCII)))
+                            }
+                            (text.startsWith("ZK") || text.startsWith("ZA") || text.startsWith("ZH")) && "," in text -> {
+                                val (ident, ok) = text.substring(2).split(",").map { it.toInt() }
+                                if (ok == 0) emit(RadioEvent.Warning("Comando ${text.substring(0, 2)}$ident rifiutato: controllare modo e stato della radio."))
+                                else {
+                                    emit(RadioEvent.Ack(text.substring(0, 2), ident))
+                                    if (text.startsWith("ZH")) c.write("ZT$ident;")
+                                }
+                                if (controls) c.write("ZV;ZQ;")
+                            }
+                            text == "ZF0" -> emit(RadioEvent.Warning("Sintonia non disponibile: fermare TX, beacon o FT8 interno."))
                         }
+                    } catch (e: IllegalArgumentException) {      // include NumberFormatException
+                        ignored(text, e.javaClass.simpleName)
+                    } catch (e: IndexOutOfBoundsException) {
+                        ignored(text, e.javaClass.simpleName)
                     }
-                    text.startsWith("ZV1,") -> {
-                        val v = text.substring(4).split(",").map { it.toInt() }
-                        if (v.size == Controls.VALUE_COUNT) emit(RadioEvent.Settings(v))
-                    }
-                    text.startsWith("ZT") && "," in text -> {
-                        val (ident, hex) = text.substring(2).split(",", limit = 2)
-                        val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-                        emit(RadioEvent.Text(ident.toInt(), String(bytes, Charsets.US_ASCII)))
-                    }
-                    (text.startsWith("ZK") || text.startsWith("ZA") || text.startsWith("ZH")) && "," in text -> {
-                        val (ident, ok) = text.substring(2).split(",").map { it.toInt() }
-                        if (ok == 0) emit(RadioEvent.Warning("Comando ${text.substring(0, 2)}$ident rifiutato: controllare modo e stato della radio."))
-                        else {
-                            emit(RadioEvent.Ack(text.substring(0, 2), ident))
-                            if (text.startsWith("ZH")) c.write("ZT$ident;")
-                        }
-                        if (controls) c.write("ZV;ZQ;")
-                    }
-                    text == "ZF0" -> emit(RadioEvent.Warning("Sintonia non disponibile: fermare TX, beacon o FT8 interno."))
                 }
             }
             if (!started && now - openedAt > 4)
                 throw RadioException("Nessuna risposta del panorama. Serve il firmware PC CONTROL, CAT ON e la stessa velocita'.")
-            if (started && now - lastReply > 4) throw RadioException("Risposte interrotte. Controllare cavo e alimentazione.")
-            if (started && !gotStatus && now - openedAt > 4) throw RadioException("Nessuno stato di frequenza dalla radio.")
+            if (started) {
+                val silence = now - lastReply
+                // Silenzio o flusso desincronizzato: prima si tenta il recupero, solo dopo si chiude la sessione.
+                if (silence > RESYNC_AFTER && now - lastResync > RESYNC_AFTER) {
+                    lastResync = now; resyncCount++
+                    parser = freshParser(parser)
+                    c.resetInput()
+                    c.write("ZP$version;ZQ;")
+                    emit(RadioEvent.Diag("Nessun dato valido da %.1f s: parser azzerato, ripeto ZP$version (tentativo %d)".format(java.util.Locale.US, silence, resyncCount)))
+                }
+                if (silence > SILENCE_FATAL)
+                    throw RadioException("Nessuna risposta valida dalla radio da ${silence.toInt()} s. Controllare cavo, alimentazione e CAT.")
+                if (!gotStatus && now - openedAt > 8) throw RadioException("Nessuno stato di frequenza dalla radio.")
+            }
         }
     }
 
     companion object {
         const val FAST_BAUD = 230_400
         const val BASE_BAUD = 115_200
+        private const val RESYNC_AFTER = 2.5
+        private const val SILENCE_FATAL = 10.0
         private const val FREQ_KEY = -1
     }
 }

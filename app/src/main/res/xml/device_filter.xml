@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adattatori USB-seriali per cui l'app compare nella scelta di Android quando si collega il cavo.
+     Filtri per costruttore (VID) cosi' coprono tutti i modelli dello stesso chip. -->
+<resources>
+    <usb-device vendor-id="6790" />   <!-- 0x1A86  WCH: CH340 / CH341 / CH9102 -->
+    <usb-device vendor-id="4292" />   <!-- 0x10C4  Silicon Labs: CP210x -->
+    <usb-device vendor-id="1027" />   <!-- 0x0403  FTDI -->
+    <usb-device vendor-id="1659" />   <!-- 0x067B  Prolific: PL2303 -->
+    <usb-device class="2" />          <!-- CDC comunicazione (ACM) -->
+    <usb-device class="10" />         <!-- CDC dati -->
+</resources>

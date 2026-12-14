@@ -8,7 +8,7 @@ import java.util.zip.CRC32
  * le risposte ZK/ZA/ZH e il formato di ZP sono dedotti da come il PC le interpreta.
  */
 class FakeRadio(private val legacy: Boolean = false, private val supportsFast: Boolean = true,
-                private val fps: Int = 30) : SerialLink {
+                private val fps: Int = 30, private val noise: Boolean = false) : SerialLink {
     private val lock = Any()
     private var out = ByteArray(0)
     private var inbuf = ""
@@ -24,6 +24,8 @@ class FakeRadio(private val legacy: Boolean = false, private val supportsFast: B
     val log = java.util.Collections.synchronizedList(ArrayList<String>())
     @Volatile var closed = false
     @Volatile var ft8Busy = false
+    /** true = la radio non invia nulla (simula un blocco del flusso); i dati restano in coda. */
+    @Volatile var stall = false
     @Volatile var radioUtc = 0L
     @Volatile var corruptRecord = false
     var records = ArrayList<String>()
@@ -43,6 +45,7 @@ class FakeRadio(private val legacy: Boolean = false, private val supportsFast: B
     // --- SerialLink
     override fun read(max: Int): ByteArray {
         Thread.sleep(2)
+        if (stall) return ByteArray(0)
         pump()
         synchronized(lock) {
             val n = minOf(max, out.size)
@@ -113,6 +116,12 @@ class FakeRadio(private val legacy: Boolean = false, private val supportsFast: B
         val f = SpectrumFrame(seq, freq, freq, 48000, mode, flags, -73.5, ByteArray(512) { ((it * 3 + seq) % 256).toByte() })
         val step = if (streamVersion == 2) 128 else 64
         val blob = (0 until 512 step step).map { Protocol.packet(f, it, streamVersion) }.reduce { a, b -> a + b }
-        synchronized(lock) { out += blob }
+        synchronized(lock) {
+            if (noise) {   // risposte corrotte + pacchetto troncato prima di ogni quadro valido
+                out += "ZQ,,;ZV1,1,,2;ZP1,2;ZT1,ABC;ZK,;ZH-;".toByteArray()
+                out += blob.copyOf(40)
+            }
+            out += blob
+        }
     }
 }

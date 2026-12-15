@@ -9,8 +9,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -20,14 +25,19 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
@@ -75,22 +85,26 @@ class MainActivity : Activity() {
     private var logDialog: AlertDialog? = null
     private val logFile by lazy { File(getExternalFilesDir(null) ?: filesDir, "g106-scope.log") }
 
-    // viste
+    // viste (create una volta sola: arrange() le dispone in verticale o in orizzontale)
     private lateinit var scope: ScopeView
     private lateinit var connectBtn: Button
+    private lateinit var menuBtn: Button
     private lateinit var badge: TextView
     private lateinit var freqView: TextView
-    private lateinit var modeSpinner: Spinner
-    private lateinit var stepSpinner: Spinner
+    private lateinit var minusBtn: Button
+    private lateinit var plusBtn: Button
+    private lateinit var modeBtn: Button
+    private lateinit var stepCaption: TextView
+    private var stepChips: List<Button> = emptyList()
     private lateinit var meterView: TextView
     private lateinit var msgView: TextView
     private lateinit var statsView: TextView
     private lateinit var hintView: TextView
-    private lateinit var controlsBtn: Button
-    private lateinit var journalBtn: Button
     private lateinit var rxBtn: Button
     private lateinit var txBtn: Button
-    private var suppress = false
+    private var modeIndex = -1
+    private var stepIndex = 2
+    private var repeatRun: Runnable? = null
     private var msgAt = 0.0
 
     // dialoghi
@@ -158,6 +172,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         started = false
         ui.removeCallbacks(loop)
+        repeatRun?.let { ui.removeCallbacks(it) }
         // L'app in background non deve lasciare la radio con il panorama attivo: chiude il collegamento
         // (invia ZA12;ZP0 e ripristina il baud) e lo riapre al ritorno in primo piano.
         if (link != null) { log("App in background: chiudo il collegamento e lo riapro al ritorno"); reconnectWanted = true; link?.stopLink() }
@@ -171,102 +186,239 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------ UI principale
+    private val cBg = Color.rgb(8, 17, 30)
+    private val cPanel = Color.rgb(20, 36, 60)
+    private val cText = Color.rgb(228, 235, 245)
+    private val cDim = Color.rgb(140, 160, 190)
+    private val cAmber = Color.rgb(255, 176, 32)
+    private val cCyan = Color.rgb(25, 211, 243)
+
+    private val isLandscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    private val isTablet get() = resources.configuration.smallestScreenWidthDp >= 600
+    private val isCompact get() = isLandscape && resources.configuration.screenHeightDp < 420
+
+    /** Sfondo arrotondato con effetto "ripple" al tocco. */
+    private fun shape(fill: Int, radiusDp: Int = 12): Drawable {
+        fun g(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = px(radiusDp).toFloat() }
+        return RippleDrawable(ColorStateList.valueOf(Color.argb(90, 255, 255, 255)), g(fill), g(Color.WHITE))
+    }
+
+    private fun pill(text: String, fill: Int = cPanel, color: Int = cText, sizeSp: Float = 16f) = Button(this).apply {
+        this.text = text; setAllCaps(false); textSize = sizeSp; setTextColor(color); typeface = Typeface.DEFAULT_BOLD
+        background = shape(fill); stateListAnimator = null
+        minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+        setPadding(px(8), 0, px(8), 0)
+    }
+
+    private fun setOn(v: View, on: Boolean) { v.isEnabled = on; v.alpha = if (on) 1f else 0.4f }
+
+    private fun <T : View> T.free(): T { (parent as? ViewGroup)?.removeView(this); return this }
+
+    private fun lp(w: Int, h: Int, weight: Float = 0f, l: Int = 0, t: Int = 0, r: Int = 0, b: Int = 0) =
+        LinearLayout.LayoutParams(w, h, weight).apply { setMargins(l, t, r, b) }
+
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(8, 17, 30))
-            setPadding(px(8), px(8), px(8), px(8))
+        window.statusBarColor = cBg; window.navigationBarColor = cBg
+
+        connectBtn = pill("Connetti", cPanel, cCyan, 15f).apply {
+            setOnClickListener { if (link == null) { reconnectWanted = false; connect() } else disconnect() }
         }
-        fun btn(text: String, onClick: () -> Unit) = Button(this).apply {
-            this.text = text; setAllCaps(false); minHeight = 0; minimumHeight = px(40)
-            setOnClickListener { onClick() }
+        menuBtn = pill("☰  Menu", cPanel, cText, 15f).apply { setOnClickListener { showMenu() } }
+        badge = TextView(this).apply {
+            setTextColor(cDim); textSize = 13f; gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }
 
-        // riga 1: connessione + stato + log
-        connectBtn = btn("Connetti") { if (link == null) { reconnectWanted = false; connect() } else disconnect() }
-        badge = TextView(this).apply { setTextColor(Color.rgb(140, 160, 190)); textSize = 13f; gravity = Gravity.CENTER_VERTICAL }
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(connectBtn)
-            addView(badge, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = px(8) })
-            addView(btn("Log") { showLog() })
-        })
-
-        // riga 2: frequenza + modo
+        // frequenza: tocco = digitazione diretta; il testo si ridimensiona da solo alla larghezza disponibile
         freqView = TextView(this).apply {
-            typeface = Typeface.MONOSPACE; textSize = 32f; setTextColor(Color.rgb(255, 176, 32)); text = "--.---.---"
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); setTextColor(cAmber); text = "--.---.---"
+            gravity = Gravity.CENTER; maxLines = 1
+            setAutoSizeTextTypeUniformWithConfiguration(18, 44, 1, TypedValue.COMPLEX_UNIT_SP)
             setOnClickListener { askFrequency() }
         }
-        modeSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, Controls.MODE_CHOICES)
-            onItemSelectedListener = onSelected { pos ->
-                if (!suppress && link != null && model.remoteReady) {
-                    link?.setting(0, pos); model.settingPending[0] = monotonic() + 1.0
-                }
-            }
-        }
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(freqView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(modeSpinner)
-        })
+        meterView = TextView(this).apply { setTextColor(cDim); textSize = 13f; gravity = Gravity.CENTER; maxLines = 1 }
+        minusBtn = pill("−", cPanel, cText, 32f).also { holdRepeat(it, -1) }
+        plusBtn = pill("+", cPanel, cText, 32f).also { holdRepeat(it, 1) }
 
-        // riga 3: passo, -, +, S-meter
-        stepSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, steps.map { "$it Hz" })
-            setSelection(steps.indexOf(prefs.getInt("step", 100)).coerceAtLeast(0))
-            onItemSelectedListener = onSelected { prefs.edit().putInt("step", steps[it]).apply() }
+        // passo di sintonia: scelta con un tocco
+        stepIndex = steps.indexOf(prefs.getInt("step", 100)).coerceAtLeast(0)
+        stepChips = steps.mapIndexed { i, hz ->
+            pill(if (hz >= 1000) "${hz / 1000}k" else "$hz", cPanel, cText, 14f).apply { setOnClickListener { selectStep(i) } }
         }
-        meterView = TextView(this).apply { setTextColor(Color.rgb(140, 160, 190)); textSize = 13f; gravity = Gravity.CENTER }
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(btn("−") { nudge(-1) }); addView(stepSpinner); addView(btn("+") { nudge(1) })
-            addView(meterView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        })
+        stepCaption = TextView(this).apply { text = "Passo di sintonia (Hz)"; setTextColor(cDim); textSize = 12f }
+        selectStep(stepIndex)
 
-        // riga 4: Controlli, Giornale, RX/STOP, TX (pesi uguali: in verticale non si tagliano)
-        controlsBtn = btn("Controlli") { showControls() }
-        journalBtn = btn("Giornale FT8") { showJournal() }
-        rxBtn = btn("RX/STOP") { link?.action(Controls.ACTION_RX_STOP) }
-        txBtn = btn("TX") { toast("Tieni premuto TX per trasmettere") }.apply {
+        modeBtn = pill("Modo ▾", cPanel, cText, 15f).apply { setOnClickListener { chooseMode() } }
+        rxBtn = pill("RX/STOP", Color.rgb(22, 84, 52), Color.WHITE, 15f).apply {
+            setOnClickListener { link?.action(Controls.ACTION_RX_STOP) }
+        }
+        txBtn = pill("TX", Color.rgb(122, 32, 38), Color.WHITE, 16f).apply {
+            setOnClickListener { toast("Tieni premuto TX per trasmettere") }
             setOnLongClickListener { link?.action(Controls.ACTION_TX); true }
         }
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            for (b in listOf(controlsBtn, journalBtn, rxBtn, txBtn)) {
-                b.textSize = 12f
-                addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            }
-        })
 
-        // statistiche di collegamento e suggerimento del cursore
-        statsView = TextView(this).apply { textSize = 11f; typeface = Typeface.MONOSPACE; setTextColor(Color.rgb(110, 130, 160)) }
-        hintView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(25, 211, 243)) }
-        root.addView(statsView); root.addView(hintView)
+        statsView = TextView(this).apply { textSize = 11f; typeface = Typeface.MONOSPACE; setTextColor(cDim) }
+        hintView = TextView(this).apply { textSize = 13f; setTextColor(cCyan); maxLines = 1; gravity = Gravity.END }
+        msgView = TextView(this).apply {
+            textSize = 13f; setTextColor(cDim); minLines = 1; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+        }
 
-        // waterfall/spettro
         scope = ScopeView(this, model).apply {
             palette = prefs.getString("palette", "RAINBOW") ?: "RAINBOW"
             floor = prefs.getFloat("floor", Spectrum.DEFAULT_FLOOR.toFloat()).toDouble()
             ceiling = prefs.getFloat("ceiling", Spectrum.DEFAULT_CEILING.toFloat()).toDouble()
-            stepHz = { steps[stepSpinner.selectedItemPosition.coerceAtLeast(0)] }
+            stepHz = { steps[stepIndex] }
             onTune = { tuneTo(it) }
             onHint = { h -> hintView.text = h ?: "" }
+            minimumHeight = px(120)
         }
-        root.addView(scope, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        arrange()
+        enableControls()
+    }
 
-        // limiti e tavolozza
+    /**
+     * Dispone le stesse viste in verticale (scope grande, comandi in basso a portata di pollice) oppure in
+     * orizzontale (scope a sinistra a tutta altezza, pannello comandi a destra, scorrevole se lo schermo è basso).
+     */
+    private fun arrange() {
+        val k = if (isTablet) 1.25f else 1f
+        fun h(v: Int) = px((v * k).toInt())
+        val gap = px(8); val small = px(6)
+        val topH = h(44); val tuneH = h(if (isCompact) 56 else 68); val chipH = h(44); val actH = h(if (isCompact) 48 else 56)
+        val side = h(if (isCompact) 60 else 72)
+        val MATCH = ViewGroup.LayoutParams.MATCH_PARENT; val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+        val land = isLandscape
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            if (land) {
+                addView(connectBtn.free(), lp(0, topH, 1f, r = gap)); addView(menuBtn.free(), lp(0, topH, 1f))
+            } else {
+                addView(connectBtn.free(), lp(h(120), topH))
+                addView(badge.free(), lp(0, MATCH, 1f, l = gap, r = gap)); addView(menuBtn.free(), lp(h(104), topH))
+            }
+        }
+        val freqBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            addView(freqView.free(), lp(MATCH, WRAP)); addView(meterView.free(), lp(MATCH, WRAP))
+        }
+        val tuneRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(minusBtn.free(), lp(side, tuneH)); addView(freqBox, lp(0, WRAP, 1f, l = small, r = small)); addView(plusBtn.free(), lp(side, tuneH))
+        }
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            for ((i, c) in stepChips.withIndex()) addView(c.free(), lp(0, chipH, 1f, r = if (i == stepChips.size - 1) 0 else small))
+        }
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(modeBtn.free(), lp(0, actH, 0.8f, r = gap)); addView(rxBtn.free(), lp(0, actH, 1f, r = gap)); addView(txBtn.free(), lp(0, actH, 1f))
+        }
+        val infoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(msgView.free(), lp(0, WRAP, 1f, r = gap)); addView(hintView.free(), lp(WRAP, WRAP))
+        }
+
+        val root = LinearLayout(this).apply { setBackgroundColor(cBg); setPadding(gap, gap, gap, gap) }
+        if (!land) {
+            root.orientation = LinearLayout.VERTICAL
+            root.addView(topBar, lp(MATCH, WRAP))
+            root.addView(tuneRow, lp(MATCH, WRAP, t = gap))
+            root.addView(scope.free(), lp(MATCH, 0, 1f, t = gap, b = small))
+            root.addView(infoRow, lp(MATCH, WRAP))
+            root.addView(chipsRow, lp(MATCH, WRAP, t = small))
+            root.addView(actionRow, lp(MATCH, WRAP, t = gap))
+        } else {
+            root.orientation = LinearLayout.HORIZONTAL
+            val left = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(scope.free(), lp(MATCH, 0, 1f)); addView(infoRow, lp(MATCH, WRAP, t = small))
+            }
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(topBar, lp(MATCH, WRAP))
+                addView(badge.free(), lp(MATCH, WRAP, t = small))
+                addView(tuneRow, lp(MATCH, WRAP, t = gap))
+                addView(stepCaption.free(), lp(MATCH, WRAP, t = gap, b = px(2)))
+                addView(chipsRow, lp(MATCH, WRAP))
+                addView(actionRow, lp(MATCH, WRAP, t = gap))
+            }
+            val sidePx = (resources.displayMetrics.widthPixels * 0.38f).toInt().coerceIn(px(270), px(400))
+            root.addView(left, lp(0, MATCH, 1f))
+            root.addView(ScrollView(this).apply { isFillViewport = true; addView(panel) }, lp(sidePx, MATCH, l = gap))
+        }
+        setContentView(root)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        arrange()
+    }
+
+    private fun selectStep(i: Int) {
+        stepIndex = i
+        prefs.edit().putInt("step", steps[i]).apply()
+        for ((n, c) in stepChips.withIndex()) {
+            val on = n == i
+            c.background = shape(if (on) cAmber else cPanel); c.setTextColor(if (on) Color.rgb(20, 20, 20) else cText)
+        }
+    }
+
+    /** −/+ : un tocco = un passo; tenendo premuto si ripete (lentamente, per non stressare la radio). */
+    private fun holdRepeat(b: View, dir: Int) {
+        val rep = object : Runnable {
+            override fun run() { if (!model.canTune) return; nudge(dir); ui.postDelayed(this, 150) }
+        }
+        b.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { v.isPressed = true; nudge(dir); repeatRun = rep; ui.postDelayed(rep, 450) }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { v.isPressed = false; ui.removeCallbacks(rep) }
+            }
+            true
+        }
+    }
+
+    private fun updateModeButton() {
+        val name = Controls.MODE_CHOICES.getOrNull(modeIndex)?.substringBefore(" ") ?: "Modo"
+        modeBtn.text = "$name ▾"
+    }
+
+    private fun chooseMode() {
+        if (link == null || !model.remoteReady) return
+        AlertDialog.Builder(this).setTitle("Modo").setItems(Controls.MODE_CHOICES.toTypedArray()) { _, pos ->
+            modeIndex = pos; updateModeButton()
+            link?.setting(0, pos); model.settingPending[0] = monotonic() + 1.0
+        }.show()
+    }
+
+    // ------------------------------------------------------------------ menu (funzioni secondarie)
+    private fun showMenu() {
+        val on = link != null && model.connected
+        PopupMenu(this, menuBtn).apply {
+            menu.add(0, 1, 0, "Controlli radio").isEnabled = on && model.remoteReady
+            menu.add(0, 2, 1, "Giornale FT8 · ora UTC").isEnabled = on
+            menu.add(0, 3, 2, "Waterfall: livelli e colori")
+            menu.add(0, 4, 3, "Log e diagnostica")
+            setOnMenuItemClickListener {
+                when (it.itemId) { 1 -> showControls(); 2 -> showJournal(); 3 -> showDisplay(); 4 -> showLog() }
+                true
+            }
+            show()
+        }
+    }
+
+    /** Livelli min/max del grafico e tavolozza dei colori (prima erano sempre in fondo allo schermo). */
+    private fun showDisplay() {
         fun seek(label: String, min: Int, max: Int, value: Int, onChange: (Int) -> Unit): LinearLayout {
-            val tv = TextView(this).apply { setTextColor(Color.rgb(140, 160, 190)); textSize = 12f; text = "$label $value" }
+            val tv = TextView(this).apply { setTextColor(cDim); textSize = 14f; text = "$label $value" }
             val sb = SeekBar(this).apply {
                 this.max = max - min; progress = (value - min).coerceIn(0, max - min)
-                setOnSeekBarChangeListener(onProgress { p, user ->
-                    tv.text = "$label ${min + p}"; if (user) onChange(min + p)
-                })
+                setOnSeekBarChangeListener(onProgress { p, user -> tv.text = "$label ${min + p}"; if (user) onChange(min + p) })
             }
             return LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                addView(tv, LinearLayout.LayoutParams(px(76), LinearLayout.LayoutParams.WRAP_CONTENT)); addView(sb, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(tv, LinearLayout.LayoutParams(px(110), LinearLayout.LayoutParams.WRAP_CONTENT))
+                addView(sb, LinearLayout.LayoutParams(0, px(48), 1f))
             }
         }
         val paletteSpinner = Spinner(this).apply {
@@ -281,16 +433,22 @@ class MainActivity : Activity() {
             prefs.edit().putFloat("floor", f.toFloat()).putFloat("ceiling", c.toFloat()).apply()
         }
         var fl = scope.floor.toInt(); var ce = scope.ceiling.toInt()
-        root.addView(seek("Min dBFS", -140, -60, fl) { fl = it; applyLimits(fl, ce) })
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(seek("Max dBFS", -100, 0, ce) { ce = it; applyLimits(fl, ce) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(paletteSpinner)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(20), px(8), px(20), px(8)) }
+        col.addView(TextView(this).apply {
+            text = "Regola il contrasto del grafico: alza «Min» per scurire il rumore di fondo, abbassa «Max» per far risaltare i segnali deboli."
+            setTextColor(cDim); textSize = 13f; setPadding(0, 0, 0, px(8))
         })
-        msgView = TextView(this).apply { textSize = 13f; setTextColor(Color.rgb(140, 160, 190)); minLines = 1 }
-        root.addView(msgView)
-        setContentView(root)
-        enableControls()
+        col.addView(seek("Min dBFS", -140, -60, fl) { fl = it; applyLimits(fl, ce) })
+        col.addView(seek("Max dBFS", -100, 0, ce) { ce = it; applyLimits(fl, ce) })
+        col.addView(TextView(this).apply { text = "Colori"; setTextColor(cDim); textSize = 14f; setPadding(0, px(12), 0, 0) })
+        col.addView(paletteSpinner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(48)))
+        AlertDialog.Builder(this).setTitle("Waterfall: livelli e colori")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setPositiveButton("Chiudi", null)
+            .setNeutralButton("Predefiniti") { _, _ ->
+                scope.floor = Spectrum.DEFAULT_FLOOR; scope.ceiling = Spectrum.DEFAULT_CEILING
+                prefs.edit().putFloat("floor", Spectrum.DEFAULT_FLOOR.toFloat()).putFloat("ceiling", Spectrum.DEFAULT_CEILING.toFloat()).apply()
+            }.show()
     }
 
     private fun onSelected(f: (Int) -> Unit) = object : AdapterView.OnItemSelectedListener {
@@ -333,7 +491,12 @@ class MainActivity : Activity() {
         }
         val sv = ScrollView(this).apply { addView(tv) }
         logView = tv; logScroll = sv
-        logDialog = AlertDialog.Builder(this).setTitle("Log (file: ${logFile.name})").setView(sv)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statsView.free().apply { setPadding(px(12), px(8), px(12), 0) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.5).toInt()))
+        }
+        logDialog = AlertDialog.Builder(this).setTitle("Log (file: ${logFile.name})").setView(box)
             .setPositiveButton("Chiudi", null)
             .setNegativeButton("Svuota") { _, _ -> logLines.clear() }
             .setNeutralButton("Copia") { _, _ ->
@@ -366,11 +529,11 @@ class MainActivity : Activity() {
 
     private fun enableControls() {
         val on = link != null && model.connected
-        controlsBtn.isEnabled = on && model.remoteReady
-        journalBtn.isEnabled = on
-        rxBtn.isEnabled = on && model.remoteReady
-        txBtn.isEnabled = on && model.remoteReady && !model.journalBusy
-        modeSpinner.isEnabled = on && model.remoteReady
+        val ctl = on && model.remoteReady
+        setOn(rxBtn, ctl); setOn(txBtn, ctl && !model.journalBusy); setOn(modeBtn, ctl)
+        // −/+ restano cliccabili (mostrano il motivo del blocco) ma si attenuano quando la sintonia non è consentita
+        val tune = model.canTune
+        minusBtn.alpha = if (tune) 1f else 0.45f; plusBtn.alpha = minusBtn.alpha
         connectBtn.text = if (link == null) "Connetti" else "Disconnetti"
         if (link != null) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -383,7 +546,7 @@ class MainActivity : Activity() {
     }
 
     private fun nudge(dir: Int) {
-        if (!model.nudge(dir, steps[stepSpinner.selectedItemPosition.coerceAtLeast(0)], monotonic()))
+        if (!model.nudge(dir, steps[stepIndex], monotonic()))
             showMessage("Sintonia non disponibile (TX, beacon, FT8 interno o giornale in corso).", true)
     }
 
@@ -401,12 +564,21 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ ciclo di rendering (~60 Hz)
     private var uiAt = 0.0
+    private var lastTuneSentAt = -100.0
     private val loop = object : Runnable {
         override fun run() {
             val now = monotonic()
-            link?.frame()?.let { if (!model.connected) model.onConnected(now); model.onFrame(it, now) }   // dati validi = collegamento attivo
+            link?.frame()?.let {
+                // diagnostica: pause del panorama (>0.5 s tra due quadri) con la causa probabile
+                if (model.connected && model.lastFrameAt > 0.0 && now - model.lastFrameAt > GAP_LOG_SECONDS) {
+                    val cause = if (now - lastTuneSentAt < 3.0) "dopo sintonia inviata dall'app" else "senza comandi di sintonia dell'app (manopola radio o altro)"
+                    log("Panorama fermo %.1f s, %s: %d -> %d Hz".format(now - model.lastFrameAt, cause, model.frequency, it.dial))
+                }
+                if (!model.connected) model.onConnected(now)
+                model.onFrame(it, now)   // dati validi = collegamento attivo
+            }
             model.tick(now)
-            model.dueTune(now)?.let { link?.tune(it) }
+            model.dueTune(now)?.let { lastTuneSentAt = now; link?.tune(it) }
             if (now - uiAt >= 0.1) { uiAt = now; refreshUi(now) }
             scope.invalidate()
             if (started) ui.postDelayed(this, 16)
@@ -419,8 +591,8 @@ class MainActivity : Activity() {
         meterView.text = model.lastFrame?.let { "S %.1f%s".format(Locale.US, it.meter, if (model.transmitting) " · TX" else "") } ?: ""
         val shownMode = model.values?.get(0) ?: model.mode
         val pending = model.settingPending[0]
-        if ((pending == null || pending < now) && shownMode in 0 until Controls.MODE_CHOICES.size && modeSpinner.selectedItemPosition != shownMode) {
-            suppress = true; modeSpinner.setSelection(shownMode); suppress = false
+        if ((pending == null || pending < now) && shownMode in 0 until Controls.MODE_CHOICES.size && modeIndex != shownMode) {
+            modeIndex = shownMode; updateModeButton()
         }
         if (msgAt > 0 && now - msgAt > 12) { msgView.text = ""; msgAt = 0.0 }
         if (controlsDialog != null) refreshControls(now)
@@ -724,6 +896,7 @@ class MainActivity : Activity() {
         const val BASE_BAUD = RadioLink.BASE_BAUD
         const val REQ_EXPORT = 1
         const val MAX_LOG_LINES = 400
+        const val GAP_LOG_SECONDS = 0.5
         const val MAX_LOG_FILE = 300_000L
     }
 }

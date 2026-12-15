@@ -243,7 +243,8 @@ class RadioLink(
                 }
                 val toSend = synchronized(lock) { LinkedHashMap(pending).also { pending.clear() } }
                 val commands = ArrayList<String>()
-                for ((k, v) in toSend) commands.add(if (k == FREQ_KEY) "ZF$v;" else "ZV$k,$v;")
+                // la frequenza va sempre in 11 cifre con zeri iniziali (formato "011d" dell'originale): ZF00007110000;
+                for ((k, v) in toSend) commands.add(if (k == FREQ_KEY) "ZF${v.toString().padStart(11, '0')};" else "ZV$k,$v;")
                 while (commands.size < 8) commands.add(actions.poll() ?: break)
                 if (commands.isNotEmpty()) c.write(commands.joinToString(""))
                 if (now - lastKeepalive >= 0.5) { c.write("ZP$version;"); lastKeepalive = now }

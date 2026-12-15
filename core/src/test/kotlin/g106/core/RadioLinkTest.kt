@@ -40,7 +40,7 @@ class RadioLinkTest {
             s.collect { it is RadioEvent.Ack && it.command == "ZH" && it.ident == 1 }
             Thread.sleep(400)
             assertEquals(7_074_000, s.radio.freq); assertEquals(12, s.radio.values[3]); assertEquals("JN62", s.radio.texts[1])
-            assertTrue(s.radio.log.contains("ZF7074000")); assertTrue(s.radio.log.contains("ZV3,12"))
+            assertTrue(s.radio.log.contains("ZF00007074000")); assertTrue(s.radio.log.contains("ZV3,12"))
         } finally { s.stop() }
         assertFalse(s.link.isAlive); assertTrue(s.radio.closed); assertEquals(115200, s.radio.baudRate)
     }

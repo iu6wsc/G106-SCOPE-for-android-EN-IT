@@ -101,7 +101,7 @@ class FakeRadio(private val legacy: Boolean = false, private val supportsFast: B
             c == "ZV" -> send("ZV1," + values.joinToString(",") + ";")
             c.startsWith("ZT") && "," !in c -> { val i = c.substring(2).toInt(); send("ZT$i,${texts.getValue(i).toByteArray().joinToString("") { "%02X".format(it) }};") }
             c.startsWith("ZT") -> { val (i, h) = c.substring(2).split(","); texts[i.toInt()] = String(ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }); send("ZH$i,1;") }
-            c.startsWith("ZF") -> if (flags and 4 != 0 && flags and 1 == 0) freq = c.substring(2).toInt() else send("ZF0;")
+            c.startsWith("ZF") -> if (Regex("ZF\\d{11}").matches(c) && flags and 4 != 0 && flags and 1 == 0) freq = c.substring(2).toInt() else send("ZF0;")   // come la radio vera: solo 11 cifre
             c.startsWith("ZV") -> { val (i, v) = c.substring(2).split(",").map { it.toInt() }; values[i] = v; if (i == 0) mode = v; send("ZK$i,1;") }
             c.startsWith("ZA") -> { val n = c.substring(2).toInt(); if (n == 3) flags = flags or 1 else if (n == 4) flags = flags and 1.inv(); send("ZA$n,1;") }
         }

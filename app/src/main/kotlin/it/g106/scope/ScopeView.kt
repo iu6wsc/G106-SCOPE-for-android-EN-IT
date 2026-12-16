@@ -21,7 +21,8 @@ import g106.core.monotonic
 /**
  * Spettro (sopra) e waterfall (sotto). La matematica è tutta nel core ([Spectrum], [ScopeModel]);
  * qui c'è solo il disegno e il tocco -> frequenza.
- * Tocco/trascinamento = cursore con frequenza; rilascio = sintonizza (snap al passo scelto).
+ * Tocco/trascinamento = cursore con frequenza (comunicata in tempo reale con [onDrag]); rilascio = sintonizza
+ * (snap al passo scelto): alla radio parte un solo comando, al rilascio.
  */
 class ScopeView(context: Context, private val model: ScopeModel) : View(context) {
     var palette = "RAINBOW"
@@ -33,6 +34,8 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     var stepHz: () -> Int = { 100 }
     var onTune: ((Int) -> Unit)? = null
     var onHint: ((String?) -> Unit)? = null
+    /** Frequenza (già agganciata al passo) sotto il dito durante il trascinamento; null quando finisce. Non invia comandi. */
+    var onDrag: ((Int?) -> Unit)? = null
 
     private val d = resources.displayMetrics.density
     private val spec = RectF()
@@ -162,32 +165,60 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         c.drawText("MHz", spec.left - 5 * d, spec.bottom + 12 * d, textPaint)
     }
 
-    /** Frequenza sotto il punto (px) oppure null fuori dalle aree o senza dati. */
-    private fun frequencyAt(x: Float, y: Float): Int? {
+    // area (spettro o waterfall) in cui è iniziato il tocco: il trascinamento resta agganciato a quella,
+    // anche se il dito esce dai bordi (le coordinate vengono limitate all'area)
+    private var dragArea: RectF? = null
+    private var lastX = 0f
+    private var lastY = 0f
+
+    private fun areaAt(x: Float, y: Float): RectF? = when {
+        spec.contains(x, y) -> spec
+        wf.contains(x, y) -> wf
+        else -> null
+    }
+
+    /** Frequenza sotto il punto limitato all'area [area], oppure null senza dati. */
+    private fun frequencyIn(area: RectF, x0: Float, y0: Float): Int? {
         val frame = model.lastFrame ?: return null
-        if (spec.contains(x, y)) return Spectrum.frequencyAtSpectrum(frame.center, (x - spec.left).toDouble(), spec.width().toDouble())
-        if (wf.contains(x, y)) return model.history.frequencyAt((x - wf.left).toDouble(), ((y - wf.top) / d).toDouble(),
+        val x = x0.coerceIn(area.left, area.right - 1f)
+        val y = y0.coerceIn(area.top, area.bottom - 1f)
+        return if (area === spec) Spectrum.frequencyAtSpectrum(frame.center, (x - area.left).toDouble(), area.width().toDouble())
+        else model.history.frequencyAt((x - wf.left).toDouble(), ((y - wf.top) / d).toDouble(),
             wf.width().toDouble(), model.waterfallPhase(monotonic()))
-        return null
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                val f = frequencyAt(e.x, e.y)
-                cursorX = if (f != null) e.x else null
-                onHint?.invoke(f?.let { "${Protocol.formatFrequency(it)} Hz · rilascia per sintonizzare" })
-                invalidate()
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                dragArea = areaAt(e.x, e.y)
+                drag(e.x, e.y)
             }
+            MotionEvent.ACTION_MOVE -> drag(e.x, e.y)
             MotionEvent.ACTION_UP -> {
-                val f = frequencyAt(e.x, e.y)
+                val area = dragArea
+                val f = area?.let { frequencyIn(it, e.x, e.y) }
                 cursorX = null; onHint?.invoke(null); invalidate()
+                // prima la sintonia (la frequenza in alto resta quella nuova), poi si chiude il trascinamento
                 if (f != null) onTune?.invoke(Spectrum.snap(f.toDouble(), stepHz()))
+                onDrag?.invoke(null)
+                dragArea = null
                 performClick()
             }
-            MotionEvent.ACTION_CANCEL -> { cursorX = null; onHint?.invoke(null); invalidate() }
+            MotionEvent.ACTION_CANCEL -> { dragArea = null; cursorX = null; onHint?.invoke(null); onDrag?.invoke(null); invalidate() }
         }
         return true
+    }
+
+    /** Dito che scorre: sposta la linea e comunica la frequenza (agganciata al passo) senza inviare nulla alla radio. */
+    private fun drag(x: Float, y: Float) {
+        lastX = x; lastY = y
+        val area = dragArea
+        val f = area?.let { frequencyIn(it, x, y) }
+        cursorX = if (f != null && area != null) x.coerceIn(area.left, area.right) else null
+        onHint?.invoke(f?.let { "${Protocol.formatFrequency(Spectrum.snap(it.toDouble(), stepHz()))} Hz · rilascia per sintonizzare" })
+        onDrag?.invoke(f?.let { Spectrum.snap(it.toDouble(), stepHz()) })
+        invalidate()
     }
 
     override fun performClick(): Boolean { super.performClick(); return true }

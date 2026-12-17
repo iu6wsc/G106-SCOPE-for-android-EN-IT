@@ -19,6 +19,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.DocumentsContract
 import android.text.InputFilter
 import android.text.InputType
@@ -49,6 +51,8 @@ import g106.core.RadioEvent
 import g106.core.RadioLink
 import g106.core.ScopeModel
 import g106.core.Spectrum
+import g106.core.SpotFilter
+import g106.core.Spots
 import g106.core.monotonic
 import java.io.File
 import java.text.SimpleDateFormat
@@ -130,8 +134,19 @@ class MainActivity : Activity() {
 
     private class CRow(val base: Control, val apply: (Int) -> Unit, val touching: () -> Boolean)
 
+    // DX-Cluster (preferenze salvate: dx_on, dx_filter, dx_vibrate, dx_radius, dx_age)
+    private val feed = SpotFeed { ui.post { recomputeSpots() } }
+    private var dxCard: UiKit.Card? = null
+    private var dxStatusView: TextView? = null
+    private var dxVisAt = 0.0
+    private var dxWasOk: Boolean? = null
+
     private val steps = listOf(10, 50, 100, 500, 1000, 5000)
     private val prefs by lazy { getSharedPreferences("g106scope", MODE_PRIVATE) }
+    private val dxOn get() = prefs.getBoolean("dx_on", false)
+    private val dxFilter get() = SpotFilter.fromKey(prefs.getString("dx_filter", "all"))
+    private val dxAgeMin get() = prefs.getInt("dx_age", 30)
+    private val dxRadius get() = prefs.getInt("dx_radius", 1).coerceIn(0, 2)
     private fun px(v: Int) = kit.px(v)
 
     // ------------------------------------------------------------------ ciclo di vita
@@ -176,12 +191,14 @@ class MainActivity : Activity() {
         started = true
         if (reconnectWanted && link == null) { reconnectWanted = false; connect() }
         ui.post(loop)
+        applyDx()
     }
 
     override fun onStop() {
         started = false
         ui.removeCallbacks(loop)
         kit.cancelRepeats()
+        feed.stop()   // in background niente rete: gli spot già scaricati restano in memoria
         // L'app in background non deve lasciare la radio con il panorama attivo: chiude il collegamento
         // (invia ZA12;ZP0 e ripristina il baud) e lo riapre al ritorno in primo piano.
         if (link != null) { log("App in background: chiudo il collegamento e lo riapro al ritorno"); reconnectWanted = true; link?.stopLink() }
@@ -190,6 +207,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(usbReceiver) } catch (_: Exception) {}
+        feed.stop(clear = true)
         link?.stopLink()
         super.onDestroy()
     }
@@ -260,6 +278,9 @@ class MainActivity : Activity() {
             onHint = { h -> hintView.text = h ?: "" }
             // trascinamento: il numero in alto segue il dito in tempo reale, alla radio non parte nulla finché non si rilascia
             onDrag = { f -> dragFreq = if (f != null && model.canTune) f else null; showFrequency() }
+            // DX-Cluster: una breve vibrazione quando il dito si aggancia a uno spot
+            onSpotLock = { buzz() }
+            spotRadiusDp = DX_RADIUS_DP[dxRadius]
             minimumHeight = px(120)
         }
         buildFt8Views()
@@ -374,9 +395,158 @@ class MainActivity : Activity() {
         kit.popupMenu(menuBtn, listOf(
             UiKit.MenuEntry("Controlli radio", "Volume, filtri, CW, memorie, testi", on && model.remoteReady) { showControls() },
             UiKit.MenuEntry("FT8", "Sync orario · scarica o cancella i QSO") { showFt8() },
+            UiKit.MenuEntry("DX-Cluster", if (dxOn) "ON · ${dxFilter.title}" else "OFF · spot su waterfall e scope") { showDxCluster() },
             UiKit.MenuEntry("Waterfall", "Livelli e colori del grafico") { showDisplay() },
             UiKit.MenuEntry("Log e diagnostica", "Stato del collegamento") { showLog() },
         ))
+    }
+
+    // ------------------------------------------------------------------ DX-Cluster
+    /** Avvia o ferma il download in base a ON/OFF e all'app in primo piano; poi aggiorna gli spot mostrati. */
+    private fun applyDx() {
+        if (dxOn && started) feed.start(dxFilter.sources) else feed.stop(clear = !dxOn)
+        recomputeSpots()
+    }
+
+    /** Ricalcola gli spot da mostrare (tipo ed età) e li passa allo scope. Solo thread UI. */
+    private fun recomputeSpots() {
+        dxVisAt = monotonic()
+        scope.spots = if (dxOn) Spots.visible(feed.snapshot(), dxFilter, dxAgeMin * 60L, System.currentTimeMillis() / 1000) else emptyList()
+        refreshDxStatus()
+        // la mancanza di rete si segnala una volta sola, e solo se non c'è nulla da mostrare
+        val st = if (dxOn) feed.statuses() else emptyList()
+        val ok: Boolean? = if (st.isEmpty() || st.any { it.ok == null }) null else st.any { it.ok == true }
+        if (ok == false && dxWasOk != false && scope.spots.isEmpty()) showMessage("DX-Cluster: rete non disponibile, riprovo da solo.", true)
+        dxWasOk = ok
+    }
+
+    /** Breve vibrazione quando il dito si aggancia a uno spot (se attiva nelle impostazioni DX-Cluster). */
+    private fun buzz() {
+        if (!prefs.getBoolean("dx_vibrate", true)) return
+        try {
+            @Suppress("DEPRECATION")
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            if (v.hasVibrator()) v.vibrate(VibrationEffect.createOneShot(28, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) { }
+    }
+
+    private fun setDx(on: Boolean) {
+        prefs.edit().putBoolean("dx_on", on).apply()
+        dxWasOk = null
+        applyDx()
+    }
+
+    private fun setDxFilter(f: SpotFilter) {
+        prefs.edit().putString("dx_filter", f.key).apply()
+        if (dxOn && started) feed.start(f.sources)   // le sorgenti nuove si scaricano subito
+        recomputeSpots()
+    }
+
+    private fun refreshDxStatus() {
+        val tv = dxStatusView ?: return
+        if (!dxOn) { tv.text = ""; return }
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+        val sb = StringBuilder()
+        for (s in feed.statuses()) {
+            sb.append(s.source.label.padEnd(8))
+            when (s.ok) {
+                null -> sb.append("in attesa…")
+                true -> sb.append("✓ ${s.count} spot · ${fmt.format(Date(s.atMs))}")
+                false -> sb.append("✕ ${s.error ?: "errore"}").append(if (s.count > 0) " (uso gli ultimi ${s.count})" else "")
+            }
+            sb.append('\n')
+        }
+        sb.append("\nSul waterfall: ${scope.spots.size} spot (ultimi $dxAgeMin min)")
+        tv.text = sb.toString()
+    }
+
+    /** Interruttore grande ON/OFF: tutta la riga è un unico tocco. */
+    private fun dxSwitch(onToggle: () -> Unit): View {
+        val on = dxOn
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = kit.shape(if (on) kit.green else kit.rowBg, 18); isClickable = true
+            setPadding(px(18), px(8), px(14), px(8))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(kit.label("DX-Cluster", 22f, Color.WHITE, true))
+                addView(kit.label(if (on) "Attivo: scarica e mostra gli spot" else "Spento: nessun dato scaricato", 13f, if (on) Color.rgb(205, 230, 215) else kit.dim))
+            }, kit.lp(0, kit.WRAP, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = if (on) "ON" else "OFF"; textSize = 20f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setTextColor(if (on) kit.dark else kit.dim)
+                background = kit.rounded(if (on) kit.okColor else kit.panel, 24, if (on) 0 else kit.panelHi)
+            }, kit.lp(kit.h(88), kit.h(46)))
+            setOnClickListener { setDx(!dxOn); onToggle() }
+        }
+    }
+
+    /** Voce a scelta singola con titolo e descrizione; quella selezionata è in ambra. */
+    private fun dxOption(title: String, sub: String, selected: Boolean, onClick: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
+            background = kit.shape(if (selected) kit.amber else kit.panel, 14); isClickable = true
+            setPadding(px(16), px(6), px(16), px(6))
+            addView(kit.label(if (selected) "✓  $title" else title, 16f, if (selected) kit.dark else kit.text, true))
+            addView(kit.label(sub, 12f, if (selected) Color.rgb(60, 45, 10) else kit.dim))
+            setOnClickListener { onClick() }
+        }
+
+    /** Riga con titolo e selettore a segmenti. */
+    private fun dxChoiceRow(title: String, names: List<String>, selected: Int, onPick: (Int) -> Unit): View {
+        val box = rowBox(title)
+        var highlight: (Int) -> Unit = {}
+        val (seg, select) = kit.segmented(names) { i -> onPick(i); highlight(i) }
+        highlight = select
+        select(selected)
+        box.addView(seg, kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        return box
+    }
+
+    private fun showDxCluster() {
+        val card = kit.Card("DX-Cluster", "Spot sul waterfall e aggancio in sintonia")
+        dxCard = card
+        val gap = kit.lp(kit.MATCH, kit.WRAP, t = px(10))
+        fun fill() {
+            card.body.removeAllViews()
+            dxStatusView = null
+            card.add(dxSwitch { fill() }, kit.lp(kit.MATCH, kit.h(76), t = px(4)))
+            if (!dxOn) {
+                card.add(kit.label("Quando è OFF non viene scaricato nulla e sul waterfall non compare alcuno spot. " +
+                    "Attivalo per vedere sul waterfall chi sta trasmettendo e agganciarti con il dito.", 13f, kit.dim), gap)
+                return
+            }
+            section(card.body, "Quali spot mostrare")
+            for (f in SpotFilter.entries) {
+                card.add(dxOption(f.title, f.sub, f == dxFilter) { setDxFilter(f); fill() }, kit.lp(kit.MATCH, kit.h(58), t = px(6)))
+            }
+            section(card.body, "Aggancio in sintonia", "Trascinando il dito vicino a uno spot la frequenza si aggancia, compare il nominativo in grande e il telefono vibra.")
+            card.add(dxChoiceRow("Vibrazione all'aggancio", listOf("OFF", "ON"), if (prefs.getBoolean("dx_vibrate", true)) 1 else 0) {
+                prefs.edit().putBoolean("dx_vibrate", it == 1).apply(); if (it == 1) buzz()
+            }, kit.lp(kit.MATCH, kit.WRAP))
+            card.add(dxChoiceRow("Raggio d'aggancio", listOf("Preciso", "Normale", "Largo"), dxRadius) {
+                prefs.edit().putInt("dx_radius", it).apply(); scope.spotRadiusDp = DX_RADIUS_DP[it]
+            }, gap)
+            section(card.body, "Spot recenti", "Gli spot più vecchi di questo limite spariscono dal waterfall.")
+            card.add(dxChoiceRow("Età massima", listOf("10 min", "30 min", "60 min"), DX_AGES.indexOf(dxAgeMin).coerceAtLeast(1)) {
+                prefs.edit().putInt("dx_age", DX_AGES[it]).apply(); recomputeSpots()
+            }, kit.lp(kit.MATCH, kit.WRAP))
+            section(card.body, "Stato del download")
+            val st = TextView(this).apply {
+                typeface = Typeface.MONOSPACE; textSize = 12f; setTextColor(kit.text); setTextIsSelectable(true)
+                background = kit.rounded(kit.rowBg, 12); setPadding(px(12), px(10), px(12), px(10))
+            }
+            dxStatusView = st
+            card.add(st, kit.lp(kit.MATCH, kit.WRAP))
+            card.add(kit.pill("Aggiorna ora", kit.panel, kit.cyan, 16f).apply {
+                setOnClickListener { if (!feed.refreshNow()) toast("Attendi qualche secondo tra un aggiornamento e l'altro") else toast("Aggiornamento in corso…") }
+            }, kit.lp(kit.MATCH, kit.h(50), t = px(8)))
+            card.add(kit.label("Aggiornamento automatico ogni ${SpotFeed.REFRESH_SECONDS} s, solo con l'app aperta. Dati: HamQTH.com · pota.app · sota.org.uk. " +
+                "Gli spot POTA/SOTA/WWFF/IOTA sono riconosciuti anche dalle parole chiave nei commenti del cluster.", 11f, kit.dim), gap)
+            refreshDxStatus()
+        }
+        fill()
+        card.button("Chiudi", kit.amber, kit.dark).onDismiss { dxCard = null; dxStatusView = null }.show()
     }
 
     /** Livelli min/max del grafico e tavolozza dei colori. */
@@ -610,6 +780,7 @@ class MainActivity : Activity() {
             modeIndex = shownMode; updateModeButton()
         }
         if (msgAt > 0 && now - msgAt > 12) { msgView.text = ""; msgAt = 0.0 }
+        if (dxOn && now - dxVisAt > 20) recomputeSpots()   // gli spot invecchiano anche senza nuovi download
         if (controlsCard != null) refreshControls(now)
         refreshStats(now)
         enableControls()
@@ -1194,5 +1365,8 @@ class MainActivity : Activity() {
         const val MAX_LOG_LINES = 400
         const val GAP_LOG_SECONDS = 0.5
         const val MAX_LOG_FILE = 300_000L
+        /** Raggio d'aggancio sullo schermo (Preciso / Normale / Largo), in dp. */
+        val DX_RADIUS_DP = intArrayOf(6, 10, 16)
+        val DX_AGES = listOf(10, 30, 60)
     }
 }

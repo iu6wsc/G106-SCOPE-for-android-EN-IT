@@ -175,7 +175,11 @@ class UiKit(val a: Activity) {
             col.addView(item, lp(MATCH, h(58)))
         }
         val w = minOf(h(280), screenW - px(16))
-        pw = PopupWindow(col, w, WRAP, true).apply {
+        // con molte voci su schermi bassi (telefono in orizzontale) il menu scorre invece di uscire dallo schermo
+        val maxH = screenH - px(72)
+        val tall = entries.size * h(58) + px(12) > maxH
+        val content: View = if (tall) ScrollView(a).apply { addView(col) } else col
+        pw = PopupWindow(content, w, if (tall) maxH else WRAP, true).apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); isOutsideTouchable = true; elevation = px(12).toFloat()
         }
         pw.showAsDropDown(anchor, 0, px(6), Gravity.END)

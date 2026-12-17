@@ -5,6 +5,11 @@
          si autorizza con il dialogo di sistema USB. Il salvataggio ADIF usa il selettore file (SAF). -->
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
+    <!-- DX-Cluster: INTERNET per scaricare gli spot, VIBRATE per la vibrazione quando il dito si aggancia a uno spot.
+         Sono permessi "normali": Android li concede da solo, nessuna richiesta all'utente. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"

@@ -53,6 +53,8 @@ import g106.core.ScopeModel
 import g106.core.Spectrum
 import g106.core.SpotFilter
 import g106.core.Spots
+import g106.core.TxProbe
+import g106.core.WaterfallMath
 import g106.core.monotonic
 import java.io.File
 import java.text.SimpleDateFormat
@@ -140,6 +142,9 @@ class MainActivity : Activity() {
     private var dxStatusView: TextView? = null
     private var dxVisAt = 0.0
     private var dxWasOk: Boolean? = null
+
+    // trasmissione: misura i dati di spettro che la radio invia davvero in TX (e li scrive nel log)
+    private val txProbe = TxProbe()
 
     private val steps = listOf(10, 50, 100, 500, 1000, 5000)
     private val prefs by lazy { getSharedPreferences("g106scope", MODE_PRIVATE) }
@@ -273,6 +278,8 @@ class MainActivity : Activity() {
             palette = prefs.getString("palette", "RAINBOW") ?: "RAINBOW"
             floor = prefs.getFloat("floor", Spectrum.DEFAULT_FLOOR.toFloat()).toDouble()
             ceiling = prefs.getFloat("ceiling", Spectrum.DEFAULT_CEILING.toFloat()).toDouble()
+            wfSmooth = prefs.getInt("wf_smooth", 1)
+            wfContrast = prefs.getInt("wf_contrast", 1)
             stepHz = { steps[stepIndex] }
             onTune = { tuneTo(it) }
             onHint = { h -> hintView.text = h ?: "" }
@@ -396,7 +403,7 @@ class MainActivity : Activity() {
             UiKit.MenuEntry("Controlli radio", "Volume, filtri, CW, memorie, testi", on && model.remoteReady) { showControls() },
             UiKit.MenuEntry("FT8", "Sync orario · scarica o cancella i QSO") { showFt8() },
             UiKit.MenuEntry("DX-Cluster", if (dxOn) "ON · ${dxFilter.title}" else "OFF · spot su waterfall e scope") { showDxCluster() },
-            UiKit.MenuEntry("Waterfall", "Livelli e colori del grafico") { showDisplay() },
+            UiKit.MenuEntry("Waterfall", "Livelli, colori, morbidezza e contrasto") { showDisplay() },
             UiKit.MenuEntry("Log e diagnostica", "Stato del collegamento") { showLog() },
         ))
     }
@@ -557,14 +564,21 @@ class MainActivity : Activity() {
             scope.floor = f; scope.ceiling = c
             prefs.edit().putFloat("floor", f.toFloat()).putFloat("ceiling", c.toFloat()).apply()
         }
-        val card = kit.Card("Waterfall", "Contrasto e colori del grafico")
-        card.add(kit.label("Alza «Min» per scurire il rumore di fondo, abbassa «Max» per far risaltare i segnali deboli.", 13f, kit.dim))
+        val card = kit.Card("Waterfall", "Livelli, morbidezza, contrasto e colori")
+        card.add(kit.label("Alza «Min» per scurire il rumore di fondo, abbassa «Max» per far risaltare i segnali deboli. " +
+            "«Morbidezza» leviga il disegno (Off = pixel grezzi come prima), «Contrasto» scurisce il rumore e accende i segnali.", 13f, kit.dim))
         val minRow = NumRow("Min dBFS", { 81 }, { "${-140 + it} dB" }) { fl = -140 + it; applyLimits() }
         minRow.set(fl + 140)
         val maxRow = NumRow("Max dBFS", { 101 }, { "${-100 + it} dB" }) { ce = -100 + it; applyLimits() }
         maxRow.set(ce + 100)
         card.add(minRow.view, kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
         card.add(maxRow.view, kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
+        card.add(dxChoiceRow("Morbidezza", WaterfallMath.SMOOTH_NAMES, scope.wfSmooth) {
+            scope.wfSmooth = it; prefs.edit().putInt("wf_smooth", it).apply()
+        }, kit.lp(kit.MATCH, kit.WRAP, t = px(14)))
+        card.add(dxChoiceRow("Contrasto", WaterfallMath.CONTRAST_NAMES, scope.wfContrast) {
+            scope.wfContrast = it; prefs.edit().putInt("wf_contrast", it).apply()
+        }, kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
         val names = Spectrum.PALETTES.keys.toList()
         val paletteBtn = kit.pill("Colori: ${scope.palette} ▾", kit.rowBg, kit.text, 16f)
         paletteBtn.setOnClickListener {
@@ -762,13 +776,21 @@ class MainActivity : Activity() {
                 }
                 if (!model.connected) model.onConnected(now)
                 model.onFrame(it, now)   // dati validi = collegamento attivo
+                probeTx(now); txProbe.onFrame(it, now)
             }
             model.tick(now)
+            probeTx(now)
             model.dueTune(now)?.let { lastTuneSentAt = now; link?.tune(it) }
             if (now - uiAt >= 0.1) { uiAt = now; refreshUi(now) }
             if (!inFt8) scope.invalidate()
             if (started) ui.postDelayed(this, 16)
         }
+    }
+
+    /** Aggiorna la sonda TX (scrive nel log inizio, rapporto e fine della trasmissione) e passa lo stato allo scope. */
+    private fun probeTx(now: Double) {
+        for (line in txProbe.update(model.connected && model.transmitting, now)) log(line)
+        scope.txState = txProbe.state
     }
 
     private fun refreshUi(now: Double) {

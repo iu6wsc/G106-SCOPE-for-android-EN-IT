@@ -59,7 +59,7 @@ class ScopeModel {
         while (now - historyTick >= Spectrum.ROW_INTERVAL) {
             val f = lastFrame
             if (connected && f != null && now - lastFrameAt < STALE_FRAME && flags and Controls.FLAG_TX == 0) history.append(f)
-            else if (connected && f != null) history.blank(f)
+            else if (connected && f != null) history.blank(f, flags and Controls.FLAG_TX != 0)
             historyTick += Spectrum.ROW_INTERVAL
         }
         val dt = minOf(0.1, maxOf(0.001, now - renderAt))

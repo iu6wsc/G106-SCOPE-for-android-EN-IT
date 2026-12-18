@@ -87,7 +87,9 @@ object Spectrum {
     fun snap(frequency: Double, step: Int): Int = (Math.rint(frequency / step) * step).toInt()
 }
 
-class HistoryRow(val levels: ByteArray, val center: Int, val span: Int, val dial: Int)
+/** [blank]: riga vuota (nessun dato valido); [tx]: la riga è vuota perché la radio stava trasmettendo. */
+class HistoryRow(val levels: ByteArray, val center: Int, val span: Int, val dial: Int,
+                 val blank: Boolean = false, val tx: Boolean = false)
 
 /** Righe del waterfall; la più recente è a indice 0. */
 class History(private val capacity: Int = Spectrum.HISTORY_CAPACITY) {
@@ -97,7 +99,8 @@ class History(private val capacity: Int = Spectrum.HISTORY_CAPACITY) {
 
     private fun push(r: HistoryRow) { rows.addFirst(r); if (rows.size > capacity) rows.removeLast() }
     fun append(f: SpectrumFrame) = push(HistoryRow(f.levels, f.center, f.span, f.dial))
-    fun blank(f: SpectrumFrame) = push(HistoryRow(ByteArray(Spectrum.POINTS), f.center, f.span, f.dial))
+    fun blank(f: SpectrumFrame, tx: Boolean = false) =
+        push(HistoryRow(ByteArray(Spectrum.POINTS), f.center, f.span, f.dial, blank = true, tx = tx))
     fun clear() = rows.clear()
 
     /** Frequenza sotto il pixel (x,y) del waterfall (righe alte 2 px, scroll = phase). */

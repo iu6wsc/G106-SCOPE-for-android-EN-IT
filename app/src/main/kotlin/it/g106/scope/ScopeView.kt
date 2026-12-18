@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -20,6 +21,9 @@ import g106.core.Spectrum
 import g106.core.Spot
 import g106.core.SpotTag
 import g106.core.Spots
+import g106.core.TxProbe
+import g106.core.WaterfallBuffer
+import g106.core.WaterfallMath
 import g106.core.monotonic
 
 /**
@@ -34,11 +38,20 @@ import g106.core.monotonic
  */
 class ScopeView(context: Context, private val model: ScopeModel) : View(context) {
     var palette = "RAINBOW"
-        set(value) { field = value; invalidate() }
+        set(value) { field = value; wfDirty = true; invalidate() }
     var floor = Spectrum.DEFAULT_FLOOR
-        set(value) { field = value; invalidate() }
+        set(value) { field = value; wfDirty = true; invalidate() }
     var ceiling = Spectrum.DEFAULT_CEILING
-        set(value) { field = value; invalidate() }
+        set(value) { field = value; wfDirty = true; invalidate() }
+    /** Morbidezza del waterfall: 0 Off, 1 Media, 2 Alta (filtro tra bin e nel tempo + interpolazione cubica). */
+    var wfSmooth = 1
+        set(value) { field = value.coerceIn(0, 2); wfDirty = true; invalidate() }
+    /** Contrasto della tavolozza: 0 Normale (lineare), 1 Medio, 2 Alto (curva a S: rumore più scuro, segnali più accesi). */
+    var wfContrast = 1
+        set(value) { field = value.coerceIn(0, 2); wfDirty = true; invalidate() }
+    /** Stato della trasmissione (sonda TX): se la radio in TX non manda spettro utile la curva viene attenuata e segnalata. */
+    var txState: TxProbe.State = TxProbe.State.RX
+        set(value) { if (field != value) { field = value; invalidate() } }
     var stepHz: () -> Int = { 100 }
     var onTune: ((Int) -> Unit)? = null
     var onHint: ((String?) -> Unit)? = null
@@ -80,13 +93,13 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     private val flashBack = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val flashRect = RectF()
 
-    // cache della tabella colori e del bitmap del waterfall
-    private var table: IntArray? = null
-    private var tableKey: Triple<String, Double, Double>? = null
-    private var bmp: Bitmap? = null
-    private var bmpHead: HistoryRow? = null
-    private var bmpRows = 0
-    private var bmpKey: Triple<String, Double, Double>? = null
+    private val txPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 11f * d; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER }
+
+    // waterfall: immagine ad anello (aggiornata solo con le righe nuove) e il Bitmap che la contiene
+    private var wfBuf: WaterfallBuffer? = null
+    private var wfBmp: Bitmap? = null
+    private var wfHead: HistoryRow? = null
+    private var wfDirty = true
     private var cursorX: Float? = null
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
@@ -94,12 +107,6 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         val top = 6 * d; val total = h - top - 2 * axis - 6 * d
         spec.set(left, top, right, top + total * 0.36f)
         wf.set(left, spec.bottom + axis + 6 * d, right, h - axis)
-    }
-
-    private fun colors(): IntArray {
-        val key = Triple(palette, floor, ceiling)
-        if (key != tableKey || table == null) { table = Spectrum.argbTable(palette, floor, ceiling); tableKey = key }
-        return table!!
     }
 
     override fun onDraw(c: Canvas) {
@@ -112,10 +119,14 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
             c.drawLine(x, spec.top, x, spec.bottom, cursorPaint)
             c.drawLine(x, wf.top, x, wf.bottom, cursorPaint)
         }
+        drawTxBadge(c)
         drawFlash(c)
     }
 
     private fun drawSpectrum(c: Canvas) {
+        // in TX senza spettro utile la curva è solo l'ultimo quadro ricevuto: si attenua e c'è l'avviso (vedi drawTxBadge)
+        val dim = txState == TxProbe.State.FROZEN
+        linePaint.alpha = if (dim) 90 else 255
         c.save(); c.clipRect(spec)
         c.drawRect(spec, panel)
         for ((pos, _) in Spectrum.levelLabels(floor, ceiling)) {
@@ -134,6 +145,7 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
                 val full = Spectrum.argbTable(palette, -128.0, -0.5)
                 fillPaint.shader = LinearGradient(0f, spec.top + peak, 0f, spec.bottom,
                     IntArray(gradIdx.size) { full[gradIdx[it]] }, gradPos, Shader.TileMode.CLAMP)
+                fillPaint.alpha = if (dim) 50 else 185
                 c.drawPath(path, fillPaint)
                 path.reset()
                 for ((i, p) in pts.withIndex()) {
@@ -148,32 +160,70 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         c.restore()
     }
 
+    /**
+     * Waterfall morbido. L'immagine vive in un [WaterfallBuffer] (dominio dei livelli: filtro, interpolazione cubica,
+     * sotto-righe, tavolozza continua) e nel Bitmap si copiano solo le righe nuove; la GPU fa il resto della scalatura.
+     */
     private fun drawWaterfall(c: Canvas, now: Double) {
         c.save(); c.clipRect(wf)
         c.drawRect(wf, panel)
         val h = model.history
         val rowPx = 2f * d
-        val count = minOf(h.size, (wf.height() / rowPx).toInt() + 3)
-        if (count > 0) {
-            val head = h[0]
-            val key = Triple(palette, floor, ceiling)
-            if (bmp == null || bmpRows != count || head !== bmpHead || key != bmpKey) {
-                val t = colors()
-                val b = if (bmp?.height == count) bmp!! else Bitmap.createBitmap(Spectrum.POINTS, count, Bitmap.Config.ARGB_8888)
-                val pix = IntArray(Spectrum.POINTS * count)
-                for (r in 0 until count) {
-                    val lv = h[r].levels
-                    val o = r * Spectrum.POINTS
-                    for (x in 0 until Spectrum.POINTS) pix[o + x] = t[lv[x].toInt() and 0xFF]
+        val rows = (wf.height() / rowPx).toInt() + 3
+        val w = if (wf.width() >= 1100f) 1536 else 1024          // almeno 2 colonne per bin dello schermo
+        if (rows >= 4 && wf.width() > 2f) {
+            var buf = wfBuf
+            if (buf == null || buf.rows != rows || buf.width != w || wfDirty) {
+                // sotto-righe per riga di storico: 3 sui telefoni, meno su schermi molto grandi (limite ~0,8 milioni di pixel)
+                val sub = when { w * rows * 3 <= 800_000 -> 3; w * rows * 2 <= 800_000 -> 2; else -> 1 }
+                if (buf == null || buf.rows != rows || buf.width != w || buf.sub != sub) {
+                    buf = WaterfallBuffer(w, rows, sub)
+                    wfBuf = buf
+                    wfBmp = Bitmap.createBitmap(w, rows * sub, Bitmap.Config.ARGB_8888)
                 }
-                b.setPixels(pix, 0, Spectrum.POINTS, 0, 0, Spectrum.POINTS, count)
-                bmp = b; bmpRows = count; bmpHead = head; bmpKey = key
+                buf.configure(WaterfallMath.lut(palette, floor, ceiling, wfContrast), floor, ceiling, wfSmooth)
+                buf.rebuild(h)
+                wfHead = if (h.size > 0) h[0] else null
+                wfDirty = false
+            } else if (h.size > 0 && h[0] !== wfHead) {
+                // righe nuove dall'ultimo disegno (di norma una): si aggiungono solo quelle
+                val last = wfHead
+                var k = -1
+                if (last != null) for (r in 0 until minOf(h.size, 64)) if (h[r] === last) { k = r; break }
+                if (k > 0) for (r in k - 1 downTo 0) buf.push(h[r]) else buf.rebuild(h)
+                wfHead = h[0]
+            } else if (h.size == 0 && wfHead != null) {
+                buf.rebuild(h); wfHead = null
             }
-            val phase = model.waterfallPhase(now)
-            val top = wf.top - (2 - 2 * phase).toFloat() * d
-            c.drawBitmap(bmp!!, null, RectF(wf.left, top, wf.right, top + count * rowPx), bmpPaint)
+            val bmp = wfBmp
+            if (bmp != null) {
+                buf.takeDirty()?.let { dd ->
+                    for (i in 0..2 step 2) if (dd[i + 1] > 0) bmp.setPixels(buf.pix, dd[i] * buf.width, buf.width, 0, dd[i], buf.width, dd[i + 1])
+                }
+                val phase = model.waterfallPhase(now)
+                val top = wf.top - (2 - 2 * phase).toFloat() * d
+                val unit = rowPx / buf.sub                              // altezza di una sotto-riga sullo schermo
+                val hA = (buf.height - buf.head) * unit                 // dalla riga più recente fino al fondo dell'anello...
+                c.drawBitmap(bmp, Rect(0, buf.head, buf.width, buf.height), RectF(wf.left, top, wf.right, top + hA), bmpPaint)
+                if (buf.head > 0)                                       // ...poi il resto (le più vecchie) dall'inizio
+                    c.drawBitmap(bmp, Rect(0, 0, buf.width, buf.head), RectF(wf.left, top + hA, wf.right, top + hA + buf.head * unit), bmpPaint)
+            }
         }
         c.restore()
+    }
+
+    /** Etichetta rossa "TX" sullo spettro; se in TX la radio non manda spettro utile lo dice (la curva è attenuata). */
+    private fun drawTxBadge(c: Canvas) {
+        if (txState == TxProbe.State.RX) return
+        var text = if (txState == TxProbe.State.FROZEN) "TX · spettro non disponibile in TX" else "TX"
+        val padX = 8 * d
+        if (txPaint.measureText(text) + 2 * padX > spec.width() - 12 * d) text = "TX · no spettro"
+        val tw = txPaint.measureText(text)
+        val top = spec.top + 10 * d; val hgt = 18 * d
+        flashRect.set(spec.right - 6 * d - tw - 2 * padX, top, spec.right - 6 * d, top + hgt)
+        markBg.color = Color.argb(225, 190, 30, 40)
+        c.drawRoundRect(flashRect, 9 * d, 9 * d, markBg)
+        c.drawText(text, flashRect.centerX(), top + hgt - 5 * d, txPaint)
     }
 
     private fun drawAxes(c: Canvas) {

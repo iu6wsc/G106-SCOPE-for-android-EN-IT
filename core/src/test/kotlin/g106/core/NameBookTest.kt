@@ -77,4 +77,33 @@ class NameBookTest {
         assertFalse(lb.toJson().contains("Mario"))
         assertFalse(lb.toJson().contains("\"name\":\"Mario\""))
     }
+
+    @Test fun otherSourcesParsing() {
+        // HamDB: JSON annidato, nome in maiuscolo; non trovato = segnaposto
+        assertEquals("Hiram", NameBook.parseHamDb("""{"hamdb":{"version":"1","callsign":{"call":"W1AW","fname":"HIRAM","mi":"P","name":"MAXIM"},"messages":{"status":"OK"}}}"""))
+        assertNull(NameBook.parseHamDb("""{"hamdb":{"callsign":{"call":"NOT_FOUND","fname":"NOT_FOUND"},"messages":{"status":"NOT_FOUND"}}}"""))
+        assertNull(NameBook.parseHamDb("non json"))
+        // QRZ XML
+        val qrzLogin = "<QRZDatabase><Session><Key>abc123</Key><Count>5</Count></Session></QRZDatabase>"
+        assertEquals("abc123", NameBook.parseQrzKey(qrzLogin))
+        assertNull(NameBook.parseQrzKey("<QRZDatabase><Session><Error>Session Timeout</Error></Session></QRZDatabase>"))
+        assertEquals("John", NameBook.parseQrzName("<QRZDatabase><Callsign><call>W1AW</call><fname>JOHN A</fname><name>SMITH</name></Callsign></QRZDatabase>"))
+        assertNull(NameBook.parseQrzName("<QRZDatabase><Session><Error>Not found: XX1XX</Error></Session></QRZDatabase>"))
+        // HamQTH: preferisce il nome d'antenna (nick), poi il nome dell'indirizzo
+        assertEquals("s1", NameBook.parseHamQthSession("<HamQTH><session><session_id>s1</session_id></session></HamQTH>"))
+        assertEquals("Gigi", NameBook.parseHamQthName("<HamQTH><search><nick>Gigi</nick><adr_name>Luigi Rossi</adr_name></search></HamQTH>"))
+        assertEquals("Luigi", NameBook.parseHamQthName("<HamQTH><search><adr_name>Luigi Rossi</adr_name></search></HamQTH>"))
+        assertNull(NameBook.parseHamQthName("<HamQTH><session><error>Callsign not found</error></session></HamQTH>"))
+        // nomi con cifre o segnaposto non passano
+        assertNull(NameBook.parseQrzName("<x><fname>N0NAME1</fname></x>"))
+    }
+
+    @Test fun usCallsAndSpotComments() {
+        assertTrue(NameBook.isUsCall("W1AW")); assertTrue(NameBook.isUsCall("K4ABC/P")); assertTrue(NameBook.isUsCall("AA1AA")); assertTrue(NameBook.isUsCall("N1AB"))
+        assertFalse(NameBook.isUsCall("IK1ABC")); assertFalse(NameBook.isUsCall("DL1XYZ")); assertFalse(NameBook.isUsCall("AM3ABC"))
+        assertEquals("Mario", NameBook.fromComment("POTA I-0123 op Mario tnx"))
+        assertEquals("Jim", NameBook.fromComment("CQ name: JIM 5/9"))
+        assertNull(NameBook.fromComment("CQ POTA tnx for the park, open 20m"))
+        assertNull(NameBook.fromComment("operating from the hill"))
+    }
 }

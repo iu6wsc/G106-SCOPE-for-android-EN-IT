@@ -298,4 +298,25 @@ class LogbookTest {
         assertEquals("Mia attivazione · TX trigger ON · 1 QSO", lb.summary(d1))
         assertNotNull(lb.current(d1))
     }
+
+    @Test fun dupeCheckSameAndOtherBand() {
+        val lb = Logbook()
+        assertNull(lb.dupe(d1, "IK1ABC", "40M"))                       // nessuna operazione ancora
+        lb.save(d1, draft("IK1ABC", 7_074_000))                         // 40M
+        lb.save(d1 + 60, draft("DL1XYZ/P", 14_074_000))                 // 20M
+        lb.save(d1 + 120, draft("IK1ABC", 14_200_000))                  // 20M
+        val same = lb.dupe(d1 + 200, "ik1abc", "40M")!!
+        assertTrue(same.sameBand); assertEquals(listOf("20M"), same.otherBands)
+        val other = lb.dupe(d1 + 200, "IK1ABC", "15M")!!
+        assertFalse(other.sameBand); assertEquals(listOf("40M", "20M"), other.otherBands)
+        assertTrue(lb.dupe(d1 + 200, "DL1XYZ", "20M")!!.sameBand)       // /P e nominativo base coincidono
+        assertNull(lb.dupe(d1 + 200, "F5ABC", "20M"))
+        assertNull(lb.dupe(d1 + 200, "AB", "20M"))
+        assertFalse(lb.dupe(d1 + 200, "IK1ABC", "")!!.sameBand)         // banda ignota: solo elenco delle altre
+        // in modifica il QSO stesso non conta
+        val q = lb.operations[0].qsos.first { it.call == "DL1XYZ/P" }
+        assertNull(lb.dupe(d1 + 200, "DL1XYZ", "20M", lb.operations[0].id, q.id))
+        // il giorno dopo l'operazione corrente è un'altra: nessun avviso
+        assertNull(lb.dupe(d1 + 24 * h, "IK1ABC", "40M"))
+    }
 }

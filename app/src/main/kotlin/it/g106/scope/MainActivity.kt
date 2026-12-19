@@ -146,6 +146,18 @@ class MainActivity : Activity() {
     // trasmissione: misura i dati di spettro che la radio invia davvero in TX (e li scrive nel log)
     private val txProbe = TxProbe()
 
+    // Logbook di campo (pannello rapido, schermata, ADIF): la logica è nel core, qui solo il collegamento con radio e scope
+    private var wasTx = false
+    private val logHost = object : LogbookUi.Host {
+        override fun dialHz() = if (link != null && model.connected && model.lastFrame != null) model.shownFrequency else 0
+        override fun radioMode() = Controls.MODE_CHOICES.getOrNull(modeIndex)?.substringBefore(" ") ?: ""
+        override fun spotAtDial() = if (dxOn) scope.spotAtDial() else null
+        override fun dxOn() = this@MainActivity.dxOn
+        override fun toast(text: String) = this@MainActivity.toast(text)
+        override fun log(text: String) = this@MainActivity.log(text)
+    }
+    private val logbook by lazy { LogbookUi(this, kit, logHost) }
+
     private val steps = listOf(10, 50, 100, 500, 1000, 5000)
     private val prefs by lazy { getSharedPreferences("g106scope", MODE_PRIVATE) }
     private val dxOn get() = prefs.getBoolean("dx_on", false)
@@ -203,6 +215,7 @@ class MainActivity : Activity() {
         started = false
         ui.removeCallbacks(loop)
         kit.cancelRepeats()
+        logbook.flush()
         feed.stop()   // in background niente rete: gli spot già scaricati restano in memoria
         // L'app in background non deve lasciare la radio con il panorama attivo: chiude il collegamento
         // (invia ZA12;ZP0 e ripristina il baud) e lo riapre al ritorno in primo piano.
@@ -340,7 +353,8 @@ class MainActivity : Activity() {
         }
         val infoRow = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(msgView.free(), lp(0, WRAP, 1f, r = gap)); addView(hintView.free(), lp(WRAP, WRAP))
+            addView(msgView.free(), lp(0, WRAP, 1f, r = gap)); addView(hintView.free(), lp(WRAP, WRAP, r = gap))
+            addView(logbook.quickButton.free(), lp(h(64), h(if (compact) 30 else 34)))
         }
 
         val root = LinearLayout(this@MainActivity).apply { setBackgroundColor(bg); setPadding(gap, gap, gap, gap) }
@@ -349,6 +363,7 @@ class MainActivity : Activity() {
             root.addView(topBar, lp(MATCH, WRAP))
             root.addView(tuneRow, lp(MATCH, WRAP, t = gap))
             root.addView(scope.free(), lp(MATCH, 0, 1f, t = gap, b = small))
+            root.addView(logbook.panel.free(), lp(MATCH, WRAP, b = small))
             root.addView(infoRow, lp(MATCH, WRAP))
             root.addView(chipsRow, lp(MATCH, WRAP, t = small))
             root.addView(actionRow, lp(MATCH, WRAP, t = gap))
@@ -356,7 +371,8 @@ class MainActivity : Activity() {
             root.orientation = LinearLayout.HORIZONTAL
             val left = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(scope.free(), lp(MATCH, 0, 1f)); addView(infoRow, lp(MATCH, WRAP, t = small))
+                addView(scope.free(), lp(MATCH, 0, 1f)); addView(logbook.panel.free(), lp(MATCH, WRAP, t = small))
+                addView(infoRow, lp(MATCH, WRAP, t = small))
             }
             val panelCol = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -371,6 +387,7 @@ class MainActivity : Activity() {
             root.addView(left, lp(0, MATCH, 1f))
             root.addView(ScrollView(this@MainActivity).apply { isFillViewport = true; addView(panelCol) }, lp(sidePx, MATCH, l = gap))
         }
+        logbook.relayout()
         setContentView(root)
     }
 
@@ -403,6 +420,7 @@ class MainActivity : Activity() {
             UiKit.MenuEntry("Controlli radio", "Volume, filtri, CW, memorie, testi", on && model.remoteReady) { showControls() },
             UiKit.MenuEntry("FT8", "Sync orario · scarica o cancella i QSO") { showFt8() },
             UiKit.MenuEntry("DX-Cluster", if (dxOn) "ON · ${dxFilter.title}" else "OFF · spot su waterfall e scope") { showDxCluster() },
+            UiKit.MenuEntry("Logbook", logbook.summary()) { logbook.showScreen() },
             UiKit.MenuEntry("Waterfall", "Livelli, colori, morbidezza e contrasto") { showDisplay() },
             UiKit.MenuEntry("Log e diagnostica", "Stato del collegamento") { showLog() },
         ))
@@ -806,6 +824,11 @@ class MainActivity : Activity() {
         if (controlsCard != null) refreshControls(now)
         refreshStats(now)
         enableControls()
+        // Logbook: all'inizio di ogni trasmissione (RX -> TX) può aprirsi il pannello rapido; poi aggiorna frequenza e modo mostrati
+        val tx = model.connected && model.transmitting
+        if (tx && !wasTx) logbook.onTxStart()
+        wasTx = tx
+        logbook.tick()
     }
 
     // ------------------------------------------------------------------ USB e collegamento
@@ -1319,6 +1342,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (logbook.onResult(requestCode, resultCode, data)) return
         if (requestCode != REQ_FOLDER) return
         val uri = if (resultCode == RESULT_OK) data?.data else null
         if (uri == null) {

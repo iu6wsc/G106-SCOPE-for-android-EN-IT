@@ -215,9 +215,9 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     /** Etichetta rossa "TX" sullo spettro; se in TX la radio non manda spettro utile lo dice (la curva è attenuata). */
     private fun drawTxBadge(c: Canvas) {
         if (txState == TxProbe.State.RX) return
-        var text = if (txState == TxProbe.State.FROZEN) "TX · spettro non disponibile in TX" else "TX"
+        // in trasmissione solo la pillola rossa "TX", senza altri messaggi
+        val text = "TX"
         val padX = 8 * d
-        if (txPaint.measureText(text) + 2 * padX > spec.width() - 12 * d) text = "TX · no spettro"
         val tw = txPaint.measureText(text)
         val top = spec.top + 10 * d; val hgt = 18 * d
         flashRect.set(spec.right - 6 * d - tw - 2 * padX, top, spec.right - 6 * d, top + hgt)
@@ -389,6 +389,16 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     /** Raggio d'aggancio in Hz: [spotRadiusDp] sullo schermo (il dito non è preciso), mai meno di ±150 Hz. */
     private fun radiusHz(area: RectF): Int =
         maxOf(150, (spotRadiusDp * d * Spectrum.SPAN_HZ / area.width().coerceAtLeast(1f)).toInt())
+
+    /**
+     * Spot DX-Cluster su cui è sintonizzata la radio adesso (stessa tolleranza dell'aggancio col dito), oppure null.
+     * Lo usa il Logbook per precompilare il QSO quando si trasmette su uno spot.
+     */
+    fun spotAtDial(): Spot? {
+        if (spots.isEmpty()) return null
+        val tol = if (wf.width() > 2f) radiusHz(wf) else 150
+        return Spots.nearest(spots, model.shownFrequency, tol)
+    }
 
     /** Spot a cui agganciarsi con il dito a [raw] Hz (con isteresi: vedi [Spots.pick]). */
     private fun pickSpot(raw: Int, area: RectF): Spot? = Spots.pick(spots, raw, radiusHz(area), lockedSpot)

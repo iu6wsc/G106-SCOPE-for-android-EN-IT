@@ -47,6 +47,9 @@ class UiKit(val a: Activity) {
     val errColor = Color.rgb(255, 100, 100)
     val dark = Color.rgb(20, 20, 20)
 
+    /** Testo del pulsante «Annulla» dei dialoghi di scelta (impostato da MainActivity nella lingua corrente). */
+    var cancelText = "Annulla"
+
     // ---- misure
     private val dp get() = a.resources.displayMetrics.density
     fun px(v: Int) = (v * dp).toInt()
@@ -268,6 +271,6 @@ class UiKit(val a: Activity) {
                 setOnClickListener { c.dismiss(); onPick(i) }
             }, lp(MATCH, h(50), t = px(6)))
         }
-        c.button("Annulla").show()
+        c.button(cancelText).show()
     }
 }

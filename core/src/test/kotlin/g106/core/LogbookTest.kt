@@ -272,6 +272,25 @@ class LogbookTest {
         assertEquals("G106_Operazione_2026-12-17_2.adi", Logbook.fileName(Operation(1, "Operazione 2026-12-17 (2)", "2026-12-17", false)))
     }
 
+    @Test fun localizedTitleAndFileName() {
+        val lb = Logbook(); lb.save(d1, draft())
+        val op = lb.operations[0]
+        val t = Adif.toAdif(op, "", d1, "Operation 2026-12-17")
+        assertTrue(t.startsWith("G106 Scope logbook - Operation 2026-12-17\n"))
+        assertEquals("G106_Operation_2026-12-17_2.adi", Logbook.fileName(op, "Operation 2026-12-17 (2)"))
+        assertEquals("2026-12-17" to 1, Logbook.parseOpName("Operazione 2026-12-17"))
+        assertEquals("2026-12-17" to 3, Logbook.parseOpName("Operazione 2026-12-17 (3)"))
+        assertNull(Logbook.parseOpName("Prova"))
+    }
+
+    @Test fun nameLookupSettingPersists() {
+        val lb = Logbook()
+        assertTrue(lb.nameLookup)                                         // predefinito ON
+        assertTrue(Logbook.fromJson("{}").nameLookup)                     // file vecchi senza il campo
+        lb.nameLookup = false
+        assertFalse(Logbook.fromJson(lb.toJson()).nameLookup)
+    }
+
     @Test fun summaryText() {
         val lb = Logbook()
         assertEquals("Hunter · TX trigger OFF · 0 QSO", lb.summary(d1))

@@ -55,7 +55,7 @@ data class Spot(
     val primary get() = SpotTag.primary(tags)
 
     /** "POTA I-1234 · FT8 · 14.074" (+ età se nota). */
-    fun detail(nowSec: Long? = null): String {
+    fun detail(nowSec: Long? = null, nowText: String = "ora", agoFormat: String = "%d min fa"): String {
         val parts = ArrayList<String>()
         val act = ArrayList<String>()
         for (t in listOf(SpotTag.POTA, SpotTag.SOTA, SpotTag.WWFF, SpotTag.IOTA)) if (tags and t != 0) act.add(SpotTag.label(t))
@@ -65,7 +65,7 @@ data class Spot(
         parts.add(String.format(Locale.US, "%.3f", freqHz / 1e6))
         if (nowSec != null) {
             val m = ((nowSec - timeSec) / 60).coerceAtLeast(0)
-            parts.add(if (m < 1) "ora" else "$m min fa")
+            parts.add(if (m < 1) nowText else String.format(Locale.US, agoFormat, m))
         }
         return parts.joinToString(" · ")
     }

@@ -156,10 +156,43 @@ class MainActivity : Activity() {
         override fun toast(text: String) = this@MainActivity.toast(text)
         override fun log(text: String) = this@MainActivity.log(text)
     }
-    private val logbook by lazy { LogbookUi(this, kit, logHost) }
+    private var logbookInst: LogbookUi? = null
+    private val logbook: LogbookUi get() = logbookInst ?: LogbookUi(this, kit, logHost, lang).also { logbookInst = it }
 
     private val steps = listOf(10, 50, 100, 500, 1000, 5000)
     private val prefs by lazy { getSharedPreferences("g106scope", MODE_PRIVATE) }
+    /** Lingua dell'app (Italiano / English), cambiabile dal menu senza riavviare e senza toccare il collegamento USB. */
+    private val lang by lazy { Lang(this, prefs) }
+    private fun s(id: Int): String = lang.s(id)
+    private fun s(id: Int, vararg args: Any): String = lang.s(id, *args)
+    /** Stato mostrato nella barra in alto, ricalcolato quando cambia la lingua. */
+    private var statusFn: () -> String = { "" }
+
+    /** Traduce un messaggio italiano del core (la prima riga di un errore può avere in coda « [causa: …]»). */
+    private fun tr(text: String): String {
+        val head = text.substringBefore(" [causa:"); val tail = text.substring(head.length)
+        for (e in TR) {
+            val m = e.rx.matchEntire(head) ?: continue
+            val out = s(e.id, *m.groupValues.drop(1).toTypedArray())
+            return out + if (lang.isItalian) tail else tail.replace(" [causa:", " [cause:")
+        }
+        return text
+    }
+
+    private fun filterTitle(f: SpotFilter) = s(when (f) {
+        SpotFilter.ALL -> R.string.f_all_t; SpotFilter.POTA -> R.string.f_pota_t; SpotFilter.SOTA -> R.string.f_sota_t
+        SpotFilter.WWFF -> R.string.f_wwff_t; SpotFilter.IOTA -> R.string.f_iota_t
+    })
+
+    private fun filterSub(f: SpotFilter) = s(when (f) {
+        SpotFilter.ALL -> R.string.f_all_s; SpotFilter.POTA -> R.string.f_pota_s; SpotFilter.SOTA -> R.string.f_sota_s
+        SpotFilter.WWFF -> R.string.f_wwff_s; SpotFilter.IOTA -> R.string.f_iota_s
+    })
+
+    private fun ctlLabel(c: Control): String = when (c.id) {
+        54 -> s(R.string.ctl_lbl_54); 45 -> s(R.string.ctl_lbl_45); 56 -> s(R.string.ctl_lbl_56); 20 -> s(R.string.ctl_lbl_20)
+        else -> c.label
+    }
     private val dxOn get() = prefs.getBoolean("dx_on", false)
     private val dxFilter get() = SpotFilter.fromKey(prefs.getString("dx_filter", "all"))
     private val dxAgeMin get() = prefs.getInt("dx_age", 30)
@@ -176,7 +209,7 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbReceiver, f, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(usbReceiver, f)
-        setStatus("Non connesso")
+        setStatus { s(R.string.st_idle) }
         try { if (logFile.length() > MAX_LOG_FILE) logFile.delete() } catch (_: Exception) {}
         log("Avvio app (Android ${Build.VERSION.SDK_INT})")
         handleIntent(intent)
@@ -193,7 +226,7 @@ class MainActivity : Activity() {
         if (i?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
         val d = deviceExtra(i)
         log("Adattatore USB collegato: ${d?.let { describeDevice(it) } ?: "?"}")
-        showMessage("Adattatore USB rilevato. Premi «Connetti».", false)
+        showMessage(s(R.string.msg_usb_attached), false)
     }
 
     private fun deviceExtra(i: Intent): UsbDevice? =
@@ -243,11 +276,12 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ viste: creazione
     private fun buildUi() {
         window.statusBarColor = kit.bg; window.navigationBarColor = kit.bg
+        kit.cancelText = s(R.string.btn_cancel)
 
-        connectBtn = kit.pill("Connetti", kit.panel, kit.cyan, 15f).apply {
+        connectBtn = kit.pill(s(R.string.btn_connect), kit.panel, kit.cyan, 15f).apply {
             setOnClickListener { if (link == null) { reconnectWanted = false; connect() } else disconnect() }
         }
-        menuBtn = kit.pill("☰  Menu", kit.panel, kit.text, 15f).apply { setOnClickListener { showMenu() } }
+        menuBtn = kit.pill(s(R.string.btn_menu), kit.panel, kit.text, 15f).apply { setOnClickListener { showMenu() } }
         badge = TextView(this).apply {
             setTextColor(kit.dim); textSize = 13f; gravity = Gravity.CENTER_VERTICAL
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
@@ -269,15 +303,15 @@ class MainActivity : Activity() {
         stepChips = steps.mapIndexed { i, hz ->
             kit.pill(if (hz >= 1000) "${hz / 1000}k" else "$hz", kit.panel, kit.text, 14f).apply { setOnClickListener { selectStep(i) } }
         }
-        stepCaption = kit.label("Passo di sintonia (Hz)", 12f, kit.dim)
+        stepCaption = kit.label(s(R.string.step_caption), 12f, kit.dim)
         selectStep(stepIndex)
 
-        modeBtn = kit.pill("Modo ▾", kit.panel, kit.text, 15f).apply { setOnClickListener { chooseMode() } }
+        modeBtn = kit.pill(s(R.string.mode_default) + " ▾", kit.panel, kit.text, 15f).apply { setOnClickListener { chooseMode() } }
         rxBtn = kit.pill("RX/STOP", kit.green, Color.WHITE, 15f).apply {
             setOnClickListener { link?.action(Controls.ACTION_RX_STOP) }
         }
         txBtn = kit.pill("TX", kit.red, Color.WHITE, 16f).apply {
-            setOnClickListener { toast("Tieni premuto TX per trasmettere") }
+            setOnClickListener { toast(s(R.string.toast_tx_hold)) }
             setOnLongClickListener { link?.action(Controls.ACTION_TX); true }
         }
 
@@ -295,6 +329,7 @@ class MainActivity : Activity() {
             wfContrast = prefs.getInt("wf_contrast", 1)
             stepHz = { steps[stepIndex] }
             onTune = { tuneTo(it) }
+            hintRelease = s(R.string.hint_release); txtNow = s(R.string.spot_now); txtAgo = s(R.string.spot_ago)
             onHint = { h -> hintView.text = h ?: "" }
             // trascinamento: il numero in alto segue il dito in tempo reale, alla radio non parte nulla finché non si rilascia
             onDrag = { f -> dragFreq = if (f != null && model.canTune) f else null; showFrequency() }
@@ -401,13 +436,13 @@ class MainActivity : Activity() {
     }
 
     private fun updateModeButton() {
-        val name = Controls.MODE_CHOICES.getOrNull(modeIndex)?.substringBefore(" ") ?: "Modo"
+        val name = Controls.MODE_CHOICES.getOrNull(modeIndex)?.substringBefore(" ") ?: s(R.string.mode_default)
         modeBtn.text = "$name ▾"
     }
 
     private fun chooseMode() {
         if (link == null || !model.remoteReady) return
-        kit.chooser("Modo", Controls.MODE_CHOICES, modeIndex) { pos ->
+        kit.chooser(s(R.string.mode_default), Controls.MODE_CHOICES, modeIndex) { pos ->
             modeIndex = pos; updateModeButton()
             link?.setting(0, pos); model.settingPending[0] = monotonic() + 1.0
         }
@@ -417,13 +452,37 @@ class MainActivity : Activity() {
     private fun showMenu() {
         val on = link != null && model.connected
         kit.popupMenu(menuBtn, listOf(
-            UiKit.MenuEntry("Controlli radio", "Volume, filtri, CW, memorie, testi", on && model.remoteReady) { showControls() },
-            UiKit.MenuEntry("FT8", "Sync orario · scarica o cancella i QSO") { showFt8() },
-            UiKit.MenuEntry("DX-Cluster", if (dxOn) "ON · ${dxFilter.title}" else "OFF · spot su waterfall e scope") { showDxCluster() },
-            UiKit.MenuEntry("Logbook", logbook.summary()) { logbook.showScreen() },
-            UiKit.MenuEntry("Waterfall", "Livelli, colori, morbidezza e contrasto") { showDisplay() },
-            UiKit.MenuEntry("Log e diagnostica", "Stato del collegamento") { showLog() },
+            UiKit.MenuEntry(s(R.string.menu_controls), s(R.string.menu_controls_s), on && model.remoteReady) { showControls() },
+            UiKit.MenuEntry(s(R.string.menu_ft8), s(R.string.menu_ft8_s)) { showFt8() },
+            UiKit.MenuEntry(s(R.string.menu_dx), if (dxOn) s(R.string.menu_dx_on, filterTitle(dxFilter)) else s(R.string.menu_dx_off)) { showDxCluster() },
+            UiKit.MenuEntry(s(R.string.menu_logbook), logbook.summary()) { logbook.showScreen() },
+            UiKit.MenuEntry(s(R.string.menu_wf), s(R.string.menu_wf_s)) { showDisplay() },
+            UiKit.MenuEntry(s(R.string.menu_log), s(R.string.menu_log_s)) { showLog() },
+            UiKit.MenuEntry(s(R.string.menu_lang), s(R.string.menu_lang_s)) { chooseLanguage() },
         ))
+    }
+
+    // ------------------------------------------------------------------ lingua
+    private fun chooseLanguage() {
+        kit.chooser(s(R.string.lang_title), listOf(s(R.string.lang_it), s(R.string.lang_en)), if (lang.isItalian) 0 else 1) { i ->
+            val c = if (i == 0) Lang.IT else Lang.EN
+            if (c != lang.code) applyLanguage(c)
+        }
+    }
+
+    /**
+     * Cambio lingua al volo: si ricostruiscono le viste (niente recreate(): chiuderebbe il collegamento USB).
+     * Logbook, menu e dialoghi si rileggono dalle risorse della nuova lingua.
+     */
+    private fun applyLanguage(c: String) {
+        logbook.flush(); logbookInst = null
+        lang.set(c)
+        controlsCard?.dismiss()
+        buildUi()
+        badge.text = statusFn()
+        msgView.text = ""; msgAt = 0.0
+        updateModeButton(); recomputeSpots(); refreshFolderLabel(); enableControls()
+        log("Lingua: $c")
     }
 
     // ------------------------------------------------------------------ DX-Cluster
@@ -441,7 +500,7 @@ class MainActivity : Activity() {
         // la mancanza di rete si segnala una volta sola, e solo se non c'è nulla da mostrare
         val st = if (dxOn) feed.statuses() else emptyList()
         val ok: Boolean? = if (st.isEmpty() || st.any { it.ok == null }) null else st.any { it.ok == true }
-        if (ok == false && dxWasOk != false && scope.spots.isEmpty()) showMessage("DX-Cluster: rete non disponibile, riprovo da solo.", true)
+        if (ok == false && dxWasOk != false && scope.spots.isEmpty()) showMessage(s(R.string.dx_net_down), true)
         dxWasOk = ok
     }
 
@@ -472,16 +531,16 @@ class MainActivity : Activity() {
         if (!dxOn) { tv.text = ""; return }
         val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
         val sb = StringBuilder()
-        for (s in feed.statuses()) {
-            sb.append(s.source.label.padEnd(8))
-            when (s.ok) {
-                null -> sb.append("in attesa…")
-                true -> sb.append("✓ ${s.count} spot · ${fmt.format(Date(s.atMs))}")
-                false -> sb.append("✕ ${s.error ?: "errore"}").append(if (s.count > 0) " (uso gli ultimi ${s.count})" else "")
+        for (st in feed.statuses()) {
+            sb.append(st.source.label.padEnd(8))
+            when (st.ok) {
+                null -> sb.append(s(R.string.dxs_wait))
+                true -> sb.append(s(R.string.dxs_ok, st.count, fmt.format(Date(st.atMs))))
+                false -> sb.append(s(R.string.dxs_err, tr(st.error ?: s(R.string.dxs_error_default)))).append(if (st.count > 0) " " + s(R.string.dxs_using, st.count) else "")
             }
             sb.append('\n')
         }
-        sb.append("\nSul waterfall: ${scope.spots.size} spot (ultimi $dxAgeMin min)")
+        sb.append("\n").append(s(R.string.dxs_on_wf, scope.spots.size, dxAgeMin))
         tv.text = sb.toString()
     }
 
@@ -494,11 +553,11 @@ class MainActivity : Activity() {
             setPadding(px(18), px(8), px(14), px(8))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(kit.label("DX-Cluster", 22f, Color.WHITE, true))
-                addView(kit.label(if (on) "Attivo: scarica e mostra gli spot" else "Spento: nessun dato scaricato", 13f, if (on) Color.rgb(205, 230, 215) else kit.dim))
+                addView(kit.label(s(R.string.dx_title), 22f, Color.WHITE, true))
+                addView(kit.label(s(if (on) R.string.dx_switch_on else R.string.dx_switch_off), 13f, if (on) Color.rgb(205, 230, 215) else kit.dim))
             }, kit.lp(0, kit.WRAP, 1f))
             addView(TextView(this@MainActivity).apply {
-                text = if (on) "ON" else "OFF"; textSize = 20f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                text = s(if (on) R.string.on_label else R.string.off_label); textSize = 20f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
                 setTextColor(if (on) kit.dark else kit.dim)
                 background = kit.rounded(if (on) kit.okColor else kit.panel, 24, if (on) 0 else kit.panelHi)
             }, kit.lp(kit.h(88), kit.h(46)))
@@ -529,7 +588,7 @@ class MainActivity : Activity() {
     }
 
     private fun showDxCluster() {
-        val card = kit.Card("DX-Cluster", "Spot sul waterfall e aggancio in sintonia")
+        val card = kit.Card(s(R.string.dx_title), s(R.string.dx_sub))
         dxCard = card
         val gap = kit.lp(kit.MATCH, kit.WRAP, t = px(10))
         fun fill() {
@@ -537,41 +596,39 @@ class MainActivity : Activity() {
             dxStatusView = null
             card.add(dxSwitch { fill() }, kit.lp(kit.MATCH, kit.h(76), t = px(4)))
             if (!dxOn) {
-                card.add(kit.label("Quando è OFF non viene scaricato nulla e sul waterfall non compare alcuno spot. " +
-                    "Attivalo per vedere sul waterfall chi sta trasmettendo e agganciarti con il dito.", 13f, kit.dim), gap)
+                card.add(kit.label(s(R.string.dx_off_note), 13f, kit.dim), gap)
                 return
             }
-            section(card.body, "Quali spot mostrare")
+            section(card.body, s(R.string.dx_sec_which))
             for (f in SpotFilter.entries) {
-                card.add(dxOption(f.title, f.sub, f == dxFilter) { setDxFilter(f); fill() }, kit.lp(kit.MATCH, kit.h(58), t = px(6)))
+                card.add(dxOption(filterTitle(f), filterSub(f), f == dxFilter) { setDxFilter(f); fill() }, kit.lp(kit.MATCH, kit.h(58), t = px(6)))
             }
-            section(card.body, "Aggancio in sintonia", "Trascinando il dito vicino a uno spot la frequenza si aggancia, compare il nominativo in grande e il telefono vibra.")
-            card.add(dxChoiceRow("Vibrazione all'aggancio", listOf("OFF", "ON"), if (prefs.getBoolean("dx_vibrate", true)) 1 else 0) {
+            section(card.body, s(R.string.dx_sec_lock), s(R.string.dx_sec_lock_h))
+            card.add(dxChoiceRow(s(R.string.dx_vibrate), listOf(s(R.string.off_label), s(R.string.on_label)), if (prefs.getBoolean("dx_vibrate", true)) 1 else 0) {
                 prefs.edit().putBoolean("dx_vibrate", it == 1).apply(); if (it == 1) buzz()
             }, kit.lp(kit.MATCH, kit.WRAP))
-            card.add(dxChoiceRow("Raggio d'aggancio", listOf("Preciso", "Normale", "Largo"), dxRadius) {
+            card.add(dxChoiceRow(s(R.string.dx_radius), listOf(s(R.string.dx_rad_0), s(R.string.dx_rad_1), s(R.string.dx_rad_2)), dxRadius) {
                 prefs.edit().putInt("dx_radius", it).apply(); scope.spotRadiusDp = DX_RADIUS_DP[it]
             }, gap)
-            section(card.body, "Spot recenti", "Gli spot più vecchi di questo limite spariscono dal waterfall.")
-            card.add(dxChoiceRow("Età massima", listOf("10 min", "30 min", "60 min"), DX_AGES.indexOf(dxAgeMin).coerceAtLeast(1)) {
+            section(card.body, s(R.string.dx_sec_recent), s(R.string.dx_sec_recent_h))
+            card.add(dxChoiceRow(s(R.string.dx_maxage), DX_AGES.map { s(R.string.dx_age_fmt, it) }, DX_AGES.indexOf(dxAgeMin).coerceAtLeast(1)) {
                 prefs.edit().putInt("dx_age", DX_AGES[it]).apply(); recomputeSpots()
             }, kit.lp(kit.MATCH, kit.WRAP))
-            section(card.body, "Stato del download")
+            section(card.body, s(R.string.dx_sec_status))
             val st = TextView(this).apply {
                 typeface = Typeface.MONOSPACE; textSize = 12f; setTextColor(kit.text); setTextIsSelectable(true)
                 background = kit.rounded(kit.rowBg, 12); setPadding(px(12), px(10), px(12), px(10))
             }
             dxStatusView = st
             card.add(st, kit.lp(kit.MATCH, kit.WRAP))
-            card.add(kit.pill("Aggiorna ora", kit.panel, kit.cyan, 16f).apply {
-                setOnClickListener { if (!feed.refreshNow()) toast("Attendi qualche secondo tra un aggiornamento e l'altro") else toast("Aggiornamento in corso…") }
+            card.add(kit.pill(s(R.string.dx_refresh), kit.panel, kit.cyan, 16f).apply {
+                setOnClickListener { if (!feed.refreshNow()) toast(s(R.string.toast_wait)) else toast(s(R.string.toast_refreshing)) }
             }, kit.lp(kit.MATCH, kit.h(50), t = px(8)))
-            card.add(kit.label("Aggiornamento automatico ogni ${SpotFeed.REFRESH_SECONDS} s, solo con l'app aperta. Dati: HamQTH.com · pota.app · sota.org.uk. " +
-                "Gli spot POTA/SOTA/WWFF/IOTA sono riconosciuti anche dalle parole chiave nei commenti del cluster.", 11f, kit.dim), gap)
+            card.add(kit.label(s(R.string.dx_foot, SpotFeed.REFRESH_SECONDS.toInt()), 11f, kit.dim), gap)
             refreshDxStatus()
         }
         fill()
-        card.button("Chiudi", kit.amber, kit.dark).onDismiss { dxCard = null; dxStatusView = null }.show()
+        card.button(s(R.string.btn_close), kit.amber, kit.dark).onDismiss { dxCard = null; dxStatusView = null }.show()
     }
 
     /** Livelli min/max del grafico e tavolozza dei colori. */
@@ -582,35 +639,34 @@ class MainActivity : Activity() {
             scope.floor = f; scope.ceiling = c
             prefs.edit().putFloat("floor", f.toFloat()).putFloat("ceiling", c.toFloat()).apply()
         }
-        val card = kit.Card("Waterfall", "Livelli, morbidezza, contrasto e colori")
-        card.add(kit.label("Alza «Min» per scurire il rumore di fondo, abbassa «Max» per far risaltare i segnali deboli. " +
-            "«Morbidezza» leviga il disegno (Off = pixel grezzi come prima), «Contrasto» scurisce il rumore e accende i segnali.", 13f, kit.dim))
-        val minRow = NumRow("Min dBFS", { 81 }, { "${-140 + it} dB" }) { fl = -140 + it; applyLimits() }
+        val card = kit.Card(s(R.string.wf_title), s(R.string.wf_sub))
+        card.add(kit.label(s(R.string.wf_intro), 13f, kit.dim))
+        val minRow = NumRow(s(R.string.wf_min), { 81 }, { "${-140 + it} dB" }) { fl = -140 + it; applyLimits() }
         minRow.set(fl + 140)
-        val maxRow = NumRow("Max dBFS", { 101 }, { "${-100 + it} dB" }) { ce = -100 + it; applyLimits() }
+        val maxRow = NumRow(s(R.string.wf_max), { 101 }, { "${-100 + it} dB" }) { ce = -100 + it; applyLimits() }
         maxRow.set(ce + 100)
         card.add(minRow.view, kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
         card.add(maxRow.view, kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
-        card.add(dxChoiceRow("Morbidezza", WaterfallMath.SMOOTH_NAMES, scope.wfSmooth) {
+        card.add(dxChoiceRow(s(R.string.wf_smooth), listOf(R.string.wf_smooth_0, R.string.wf_smooth_1, R.string.wf_smooth_2).map { s(it) }, scope.wfSmooth) {
             scope.wfSmooth = it; prefs.edit().putInt("wf_smooth", it).apply()
         }, kit.lp(kit.MATCH, kit.WRAP, t = px(14)))
-        card.add(dxChoiceRow("Contrasto", WaterfallMath.CONTRAST_NAMES, scope.wfContrast) {
+        card.add(dxChoiceRow(s(R.string.wf_contrast), listOf(R.string.wf_contrast_0, R.string.wf_contrast_1, R.string.wf_contrast_2).map { s(it) }, scope.wfContrast) {
             scope.wfContrast = it; prefs.edit().putInt("wf_contrast", it).apply()
         }, kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
         val names = Spectrum.PALETTES.keys.toList()
-        val paletteBtn = kit.pill("Colori: ${scope.palette} ▾", kit.rowBg, kit.text, 16f)
+        val paletteBtn = kit.pill(s(R.string.wf_colors, scope.palette), kit.rowBg, kit.text, 16f)
         paletteBtn.setOnClickListener {
-            kit.chooser("Colori", names, names.indexOf(scope.palette)) { i ->
+            kit.chooser(s(R.string.wf_colors_t), names, names.indexOf(scope.palette)) { i ->
                 scope.palette = names[i]; prefs.edit().putString("palette", names[i]).apply()
-                paletteBtn.text = "Colori: ${names[i]} ▾"
+                paletteBtn.text = s(R.string.wf_colors, names[i])
             }
         }
         card.add(paletteBtn, kit.lp(kit.MATCH, kit.h(52), t = px(14)))
-        card.button("Predefiniti", dismiss = false) {
+        card.button(s(R.string.wf_defaults), dismiss = false) {
             scope.floor = Spectrum.DEFAULT_FLOOR; scope.ceiling = Spectrum.DEFAULT_CEILING
             prefs.edit().putFloat("floor", Spectrum.DEFAULT_FLOOR.toFloat()).putFloat("ceiling", Spectrum.DEFAULT_CEILING.toFloat()).apply()
             fl = scope.floor.toInt(); ce = scope.ceiling.toInt(); minRow.set(fl + 140); maxRow.set(ce + 100)
-        }.button("Chiudi", kit.amber, kit.dark).show()
+        }.button(s(R.string.btn_close), kit.amber, kit.dark).show()
     }
 
     /**
@@ -705,16 +761,16 @@ class MainActivity : Activity() {
             typeface = Typeface.MONOSPACE; textSize = 11f; setTextColor(kit.text); setTextIsSelectable(true)
             setPadding(px(4), px(4), px(4), px(4))
         }
-        val card = kit.Card("Log e diagnostica", "File: ${logFile.name}", tall = true)
+        val card = kit.Card(s(R.string.log_title), s(R.string.log_file, logFile.name), tall = true)
         card.header.addView(statsView.apply { (parent as? ViewGroup)?.removeView(this) }, kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
         card.add(tv)
         logView = tv; logScroll = card.scroll; logCard = card
-        card.button("Copia", dismiss = false) {
+        card.button(s(R.string.log_copy), dismiss = false) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("G106 Scope log", logLines.joinToString("\n")))
-            toast("Log copiato negli appunti")
-        }.button("Svuota", dismiss = false) { logLines.clear(); renderLog() }
-            .button("Chiudi", kit.amber, kit.dark)
+            toast(s(R.string.toast_log_copied))
+        }.button(s(R.string.log_clear), dismiss = false) { logLines.clear(); renderLog() }
+            .button(s(R.string.btn_close), kit.amber, kit.dark)
             .onDismiss { logCard = null; logView = null; logScroll = null }.show()
         renderLog()
     }
@@ -730,14 +786,13 @@ class MainActivity : Activity() {
         val st = l.stats(); lastStats = st
         if (sAt > 0) {
             val dt = now - sAt
-            statsView.text = "RX %.0f quadri/s · %.1f kB/s · scartati %d · ignorati %d · resync %d · %d baud".format(
-                Locale.US, (st.frames - sFrames) / dt, (st.bytesIn - sBytes) / dt / 1000.0,
-                st.badPackets, st.ignored, st.resyncs, st.baud)
+            statsView.text = s(R.string.stats_line, "%.0f".format(Locale.US, (st.frames - sFrames) / dt),
+                "%.1f".format(Locale.US, (st.bytesIn - sBytes) / dt / 1000.0), st.badPackets, st.ignored, st.resyncs, st.baud)
         }
         sAt = now; sFrames = st.frames; sBytes = st.bytesIn
     }
 
-    private fun setStatus(text: String) { badge.text = text }
+    private fun setStatus(f: () -> String) { statusFn = f; badge.text = f() }
 
     private fun enableControls() {
         val on = link != null && model.connected
@@ -746,7 +801,7 @@ class MainActivity : Activity() {
         // −/+ restano cliccabili (mostrano il motivo del blocco) ma si attenuano quando la sintonia non è consentita
         val tune = model.canTune
         minusBtn.alpha = if (tune) 1f else 0.45f; plusBtn.alpha = minusBtn.alpha
-        connectBtn.text = if (link == null) "Connetti" else "Disconnetti"
+        connectBtn.text = s(if (link == null) R.string.btn_connect else R.string.btn_disconnect)
         if (link != null) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (inFt8) updateFt8Buttons()
@@ -755,26 +810,26 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ sintonia
     private fun tuneTo(hz: Int) {
         if (!model.requestTune(hz, monotonic()))
-            showMessage("Sintonia non disponibile (TX, beacon, FT8 interno o giornale in corso).", true)
+            showMessage(s(R.string.tune_na), true)
     }
 
     private fun nudge(dir: Int) {
         if (!model.nudge(dir, steps[stepIndex], monotonic()))
-            showMessage("Sintonia non disponibile (TX, beacon, FT8 interno o giornale in corso).", true)
+            showMessage(s(R.string.tune_na), true)
     }
 
     private fun askFrequency() {
-        if (!model.canTune) { showMessage("Sintonia non disponibile ora.", true); return }
+        if (!model.canTune) { showMessage(s(R.string.tune_na2), true); return }
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_PHONE; setSingleLine(); textSize = 26f; typeface = Typeface.MONOSPACE
             setTextColor(kit.amber); gravity = Gravity.CENTER; background = kit.rounded(kit.rowBg, 14)
             setText(Protocol.formatFrequency(model.shownFrequency)); selectAll()
         }
-        val card = kit.Card("Frequenza", "Scrivi in MHz (es. 7.074 oppure 14.074000)")
+        val card = kit.Card(s(R.string.freq_title), s(R.string.freq_sub))
         card.add(input, kit.lp(kit.MATCH, kit.h(64)))
-        card.button("Annulla").button("Sintonizza", kit.amber, kit.dark) {
+        card.button(s(R.string.btn_cancel)).button(s(R.string.freq_tune), kit.amber, kit.dark) {
             try { tuneTo(Protocol.parseFrequency(input.text.toString())) }
-            catch (e: IllegalArgumentException) { showMessage(e.message ?: "Frequenza non valida", true) }
+            catch (e: IllegalArgumentException) { showMessage(s(R.string.err_freq), true) }
         }.show()
         card.dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         input.requestFocus()
@@ -837,13 +892,13 @@ class MainActivity : Activity() {
             when (intent.action) {
                 ACTION_USB_PERMISSION ->
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) { log("Permesso USB concesso"); connect() }
-                    else { log("Permesso USB negato"); showMessage("Permesso USB negato.", true) }
+                    else { log("Permesso USB negato"); showMessage(s(R.string.msg_usb_denied), true) }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val gone = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
                     else @Suppress("DEPRECATION") intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
                     log("USB scollegato: ${gone?.let { describeDevice(it) } ?: "?"}")
                     if (gone != null && gone.deviceName == device?.deviceName && link != null) {
-                        showMessage("Cavo USB scollegato.", true, sticky = true); reconnectWanted = false; link?.stopLink()
+                        showMessage(s(R.string.msg_usb_unplugged), true, sticky = true); reconnectWanted = false; link?.stopLink()
                     }
                 }
             }
@@ -866,61 +921,61 @@ class MainActivity : Activity() {
         if (link != null) return
         val usb = getSystemService(Context.USB_SERVICE) as UsbManager
         val driver = findDriver(usb)
-        if (driver == null) { setStatus("Nessun adattatore USB"); showMessage("Nessun cavo USB seriale trovato: collegare la G106 con cavo OTG.", true); return }
+        if (driver == null) { setStatus { s(R.string.st_nousb) }; showMessage(s(R.string.msg_no_cable), true); return }
         val dev = driver.device
         log("Dispositivo: ${describeDevice(dev)} · driver ${driver.javaClass.simpleName} · porte ${driver.ports.size}")
         if (!usb.hasPermission(dev)) {
             log("Richiedo il permesso USB")
             val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_USB_PERMISSION).setPackage(packageName), PendingIntent.FLAG_MUTABLE)
-            setStatus("Richiesta permesso USB…"); usb.requestPermission(dev, pi); return
+            setStatus { s(R.string.st_usbperm) }; usb.requestPermission(dev, pi); return
         }
         val conn = usb.openDevice(dev)
-        if (conn == null) { showMessage("Impossibile aprire il dispositivo USB.", true); return }
+        if (conn == null) { showMessage(s(R.string.msg_usb_open_fail), true); return }
         val port = driver.ports.firstOrNull()
-        if (port == null) { conn.close(); showMessage("Il dispositivo USB non espone porte seriali.", true); return }
+        if (port == null) { conn.close(); showMessage(s(R.string.msg_usb_noport), true); return }
         device = dev; lastError = null; baudText = ""
         model.history.clear(); msgView.text = ""; sAt = 0.0
         log("Apro la porta a $BASE_BAUD baud")
         lateinit var l: RadioLink
         l = RadioLink(BASE_BAUD, { UsbSerialLink(port, conn, BASE_BAUD) }) { e -> ui.post { onEvent(l, e) } }
         link = l
-        setStatus("Connessione…"); l.start()
+        setStatus { s(R.string.st_connecting) }; l.start()
         enableControls()
     }
 
-    private fun disconnect() { reconnectWanted = false; link?.stopLink(); setStatus("Chiusura…") }
+    private fun disconnect() { reconnectWanted = false; link?.stopLink(); setStatus { s(R.string.st_closing) } }
 
     private fun onEvent(src: RadioLink, e: RadioEvent) {
         if (src !== link) return
         val now = monotonic()
         when (e) {
-            is RadioEvent.Status -> { setStatus(e.text); log(e.text) }
-            is RadioEvent.Warning -> { showMessage(e.text, true); log("AVVISO: ${e.text}") }
+            is RadioEvent.Status -> { val st = e.text; setStatus { tr(st) }; log(e.text) }
+            is RadioEvent.Warning -> { showMessage(tr(e.text), true); log("AVVISO: ${e.text}") }
             is RadioEvent.Diag -> log(e.text)
             is RadioEvent.Error -> {
                 // motivo esatto della disconnessione: prima riga a schermo (fissa), testo completo nel Log
                 lastError = e.text
-                showMessage("${e.text.lineSequence().first()} (dettagli: Menu › Log)", true, sticky = true)
+                showMessage(s(R.string.msg_err_details, tr(e.text.lineSequence().first())), true, sticky = true)
                 log("ERRORE: ${e.text}")
             }
-            is RadioEvent.Baud -> { baudText = " · ${e.baud} baud"; if (model.connected) setStatus("Connesso$baudText"); log("Velocita' del collegamento: ${e.baud} baud") }
+            is RadioEvent.Baud -> { baudText = " · ${e.baud} baud"; if (model.connected) { val b = baudText; setStatus { s(R.string.st_connected) + b } }; log("Velocita' del collegamento: ${e.baud} baud") }
             is RadioEvent.Connected -> {
                 if (!model.connected) { model.onConnected(now); log("Panorama attivo (max ${e.maxFps} quadri/s)") }
-                setStatus("Connesso$baudText")
+                val b = baudText; setStatus { s(R.string.st_connected) + b }
             }
             is RadioEvent.Radio -> model.onRadio(e.frequency, e.mode, e.flags, now)
             is RadioEvent.Settings -> model.onSettings(e.values)
             is RadioEvent.Text -> { texts[e.ident] = e.text; textEdits[e.ident]?.let { if (!it.hasFocus()) it.setText(e.text) } }
             is RadioEvent.Ack -> {}
-            is RadioEvent.JournalDone -> { model.journalBusy = false; log("Giornale: ${e.message}"); journalFinished(true, e.message) }
-            is RadioEvent.JournalError -> { model.journalBusy = false; log("Giornale, errore: ${e.message}"); journalFinished(false, e.message) }
+            is RadioEvent.JournalDone -> { model.journalBusy = false; log("Giornale: ${e.message}"); journalFinished(true, tr(e.message)) }
+            is RadioEvent.JournalError -> { model.journalBusy = false; log("Giornale, errore: ${e.message}"); journalFinished(false, tr(e.message)) }
             RadioEvent.Closed -> {
                 lastStats = src.stats()
                 link = null; model.onClosed()
-                setStatus(if (lastError != null) "Disconnesso" else "Non connesso")
+                val wasErr = lastError != null; setStatus { s(if (wasErr) R.string.st_disconnected else R.string.st_idle) }
                 log("Collegamento chiuso" + lastStats?.let { " · rx ${it.bytesIn} B, quadri ${it.frames}, ignorate ${it.ignored}, scartati ${it.badPackets}, resync ${it.resyncs}" }.orEmpty())
                 controlsCard?.dismiss()
-                if (journalAction != null) journalFinished(false, "Collegamento chiuso durante l'operazione: ripeterla.")
+                if (journalAction != null) journalFinished(false, s(R.string.j_closed))
                 if (reconnectWanted && started) { reconnectWanted = false; connect() }
             }
         }
@@ -955,8 +1010,8 @@ class MainActivity : Activity() {
     private fun showControls() {
         if (!model.remoteReady) return
         val groups = Controls.GROUPS.keys.toList()
-        val tabs = groups + listOf("Azioni", "Testi")
-        val card = kit.Card("Controlli radio", "− / + = un passo · tieni premuto per scorrere veloce", tall = true)
+        val tabs = groups + listOf(s(R.string.tab_actions), s(R.string.tab_texts))
+        val card = kit.Card(s(R.string.ctl_title), s(R.string.ctl_sub), tall = true)
         controlsCard = card
         controlsTab = controlsTab.coerceIn(0, tabs.size - 1)
 
@@ -972,7 +1027,7 @@ class MainActivity : Activity() {
             card.body.removeAllViews(); rows.clear(); textEdits.clear()
             when {
                 i < groups.size -> buildGroupTab(card.body, groups[i])
-                tabs[i] == "Azioni" -> buildActionsTab(card.body)
+                i == groups.size -> buildActionsTab(card.body)
                 else -> buildTextsTab(card.body)
             }
             card.scroll.scrollTo(0, 0)
@@ -985,7 +1040,7 @@ class MainActivity : Activity() {
         }
         card.header.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(tabRow) },
             kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-        card.button("Chiudi", kit.amber, kit.dark).onDismiss { controlsCard = null; rows.clear(); textEdits.clear() }.show()
+        card.button(s(R.string.btn_close), kit.amber, kit.dark).onDismiss { controlsCard = null; rows.clear(); textEdits.clear() }.show()
         fillTab(controlsTab)
     }
 
@@ -993,7 +1048,7 @@ class MainActivity : Activity() {
 
     private fun buildGroupTab(col: LinearLayout, group: String) {
         if (group == "VFO") {
-            col.addView(actionRow(listOf("◀ Banda" to Controls.ACTION_PREV_BAND, "Banda ▶" to Controls.ACTION_NEXT_BAND)), kit.lp(kit.MATCH, kit.WRAP))
+            col.addView(actionRow(listOf(s(R.string.band_prev) to Controls.ACTION_PREV_BAND, s(R.string.band_next) to Controls.ACTION_NEXT_BAND)), kit.lp(kit.MATCH, kit.WRAP))
         }
         for (c in Controls.GROUPS[group].orEmpty()) col.addView(controlRow(c), gapParams())
     }
@@ -1014,7 +1069,7 @@ class MainActivity : Activity() {
     }
 
     private fun numberRow(c: Control): View {
-        val row = NumRow(c.label, { effective(c).positions }, { p -> effective(c).let { it.text(rawOf(it, p)) } }) { p ->
+        val row = NumRow(ctlLabel(c), { effective(c).positions }, { p -> effective(c).let { it.text(rawOf(it, p)) } }) { p ->
             sendSetting(c, rawOf(effective(c), p))
         }
         rows.add(CRow(c, { raw -> row.set(progressOf(effective(c), raw)) }, { row.touching }))
@@ -1022,7 +1077,7 @@ class MainActivity : Activity() {
     }
 
     private fun segmentRow(c: Control): View {
-        val box = rowBox(c.label)
+        val box = rowBox(ctlLabel(c))
         var highlight: (Int) -> Unit = {}
         val (seg, select) = kit.segmented(c.names) { i -> sendSetting(c, rawOf(effective(c), i)); highlight(i) }
         highlight = select
@@ -1032,7 +1087,7 @@ class MainActivity : Activity() {
     }
 
     private fun pickerRow(c: Control): View {
-        val box = rowBox(c.label)
+        val box = rowBox(ctlLabel(c))
         var cur = 0
         fun namesOf(e: Control) = if (e.names.isNotEmpty()) e.names else (0 until e.positions).map { e.text(rawOf(e, it)) }
         val center = kit.pill("", kit.panel, kit.amber, 17f)
@@ -1043,7 +1098,7 @@ class MainActivity : Activity() {
         }
         val prev = kit.pill("◀", kit.panel, kit.text, 20f).also { kit.holdRepeat(it, true) { setIdx(cur - 1, true) } }
         val next = kit.pill("▶", kit.panel, kit.text, 20f).also { kit.holdRepeat(it, true) { setIdx(cur + 1, true) } }
-        center.setOnClickListener { kit.chooser(c.label, namesOf(effective(c)), cur) { setIdx(it, true) } }
+        center.setOnClickListener { kit.chooser(ctlLabel(c), namesOf(effective(c)), cur) { setIdx(it, true) } }
         box.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(prev, kit.lp(kit.h(56), kit.h(52))); addView(center, kit.lp(0, kit.h(52), 1f, l = px(6), r = px(6))); addView(next, kit.lp(kit.h(56), kit.h(52)))
@@ -1068,34 +1123,34 @@ class MainActivity : Activity() {
 
     private fun confirmAction(title: String, message: String, label: String, id: Int) {
         kit.Card(title, null, titleColor = kit.amber).add(kit.label(message, 15f, kit.text))
-            .button("Annulla").button(label, kit.amber, kit.dark) { link?.action(id) }.show()
+            .button(s(R.string.btn_cancel)).button(label, kit.amber, kit.dark) { link?.action(id) }.show()
     }
 
     private fun buildActionsTab(col: LinearLayout) {
-        section(col, "Memorie e salvataggio", "Scrivono nella memoria permanente (EEPROM) della radio: chiedono conferma.")
+        section(col, s(R.string.act_sec_mem), s(R.string.act_sec_mem_h))
         col.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(kit.pill("Salva impostazioni", kit.panel, kit.text, 15f).apply {
+            addView(kit.pill(s(R.string.act_save_set), kit.panel, kit.text, 15f).apply {
                 setOnClickListener {
-                    confirmAction("Salvare le impostazioni?", "Le impostazioni correnti vengono scritte nella memoria permanente (EEPROM) della radio.",
-                        "Salva", Controls.ACTION_SAVE_SETTINGS)
+                    confirmAction(s(R.string.act_save_set_t), s(R.string.act_save_set_m),
+                        s(R.string.act_save), Controls.ACTION_SAVE_SETTINGS)
                 }
             }, kit.lp(0, kit.h(56), 1f, r = px(8)))
-            addView(kit.pill("Salva banco memoria", kit.panel, kit.text, 15f).apply {
+            addView(kit.pill(s(R.string.act_save_mem), kit.panel, kit.text, 15f).apply {
                 setOnClickListener {
-                    confirmAction("Salvare il banco memoria?", "Il banco memoria corrente viene scritto nella memoria della radio.",
-                        "Salva", Controls.ACTION_SAVE_MEMORY)
+                    confirmAction(s(R.string.act_save_mem_t), s(R.string.act_save_mem_m),
+                        s(R.string.act_save), Controls.ACTION_SAVE_MEMORY)
                 }
             }, kit.lp(0, kit.h(56), 1f))
         })
-        section(col, "CW", "Messaggi memorizzati nella radio: attenzione, trasmettono.")
+        section(col, s(R.string.act_sec_cw), s(R.string.act_sec_cw_h))
         col.addView(actionRow(listOf("CQ" to Controls.ACTION_CQ, "CALL" to Controls.ACTION_CALL, "REPLY" to Controls.ACTION_REPLY, "END" to Controls.ACTION_END)))
-        section(col, "Beacon")
-        col.addView(actionRow(listOf("Beacon ON" to Controls.ACTION_BEACON_START, "Beacon OFF" to Controls.ACTION_BEACON_STOP)))
+        section(col, s(R.string.act_sec_beacon))
+        col.addView(actionRow(listOf(s(R.string.act_beacon_on) to Controls.ACTION_BEACON_START, s(R.string.act_beacon_off) to Controls.ACTION_BEACON_STOP)))
     }
 
     private fun buildTextsTab(col: LinearLayout) {
-        section(col, "Testi nella memoria della radio (EEPROM)", "Scrivi il testo e premi «Invia»: viene scritto nella radio.")
+        section(col, s(R.string.txt_sec), s(R.string.txt_sec_h))
         val ascii = InputFilter { src, s, e, _, _, _ -> if ((s until e).all { src[it].code in 32..126 }) null else "" }
         for ((i, f) in Controls.TEXT_FIELDS.withIndex()) {
             val (name, max) = f
@@ -1105,12 +1160,12 @@ class MainActivity : Activity() {
                 background = kit.rounded(Color.rgb(10, 20, 36), 12); setPadding(px(12), 0, px(12), 0)
             }
             textEdits[i] = edit
-            col.addView(kit.label("$name (max $max)", 13f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
+            col.addView(kit.label(s(R.string.txt_max, name, max), 13f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
             col.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 addView(edit, kit.lp(0, kit.h(52), 1f))
-                addView(kit.pill("Invia", kit.amber, kit.dark, 15f).apply {
-                    setOnClickListener { link?.text(i, edit.text.toString()); edit.clearFocus(); toast("$name inviato") }
+                addView(kit.pill(s(R.string.txt_send), kit.amber, kit.dark, 15f).apply {
+                    setOnClickListener { link?.text(i, edit.text.toString()); edit.clearFocus(); toast(s(R.string.toast_txt_sent, name)) }
                 }, kit.lp(kit.h(84), kit.h(52), l = px(8)))
             })
         }
@@ -1127,13 +1182,13 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ schermata FT8
     private fun buildFt8Views() {
-        ft8Back = kit.pill("←  Indietro", kit.panel, kit.text, 15f).apply { setOnClickListener { leaveFt8() } }
-        ft8Sync = kit.bigButton("Sync", "Imposta data e ora UTC della radio dal telefono", Color.rgb(24, 72, 120)) { startSync() }
-        ft8Download = kit.bigButton("Download log", "Scarica i QSO FT8 e salvali in una cartella a tua scelta", kit.green) { startDownload() }
-        ft8Delete = kit.bigButton("Delete log", "Cancella tutti i QSO dalla memoria della radio", kit.red) { confirmDelete() }
+        ft8Back = kit.pill(s(R.string.ft8_back), kit.panel, kit.text, 15f).apply { setOnClickListener { leaveFt8() } }
+        ft8Sync = kit.bigButton(s(R.string.ft8_sync_t), s(R.string.ft8_sync_s), Color.rgb(24, 72, 120)) { startSync() }
+        ft8Download = kit.bigButton(s(R.string.ft8_dl_t), s(R.string.ft8_dl_s), kit.green) { startDownload() }
+        ft8Delete = kit.bigButton(s(R.string.ft8_del_t), s(R.string.ft8_del_s), kit.red) { confirmDelete() }
         ft8Status = kit.label("", 14f, kit.dim)
         ft8FolderView = kit.label("", 13f, kit.dim)
-        ft8FolderBtn = kit.pill("Cambia", kit.panel, kit.cyan, 14f).apply { setOnClickListener { pickFolder() } }
+        ft8FolderBtn = kit.pill(s(R.string.ft8_change), kit.panel, kit.cyan, 14f).apply { setOnClickListener { pickFolder() } }
     }
 
     private fun showFt8() { inFt8 = true; refreshFolderLabel(); arrange(); enableControls() }
@@ -1153,8 +1208,8 @@ class MainActivity : Activity() {
         }, lp(MATCH, WRAP))
 
         val content = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(label("FT8 · log QSO", 26f, text, true), lp(MATCH, WRAP, t = gap))
-        content.addView(label("Imposta l'ora della radio, scarica o cancella i QSO.", 13f, dim),
+        content.addView(label(s(R.string.ft8_title), 26f, text, true), lp(MATCH, WRAP, t = gap))
+        content.addView(label(s(R.string.ft8_intro), 13f, dim),
             lp(MATCH, WRAP, b = gap))
         if (land) {
             content.addView(LinearLayout(this@MainActivity).apply {
@@ -1191,16 +1246,16 @@ class MainActivity : Activity() {
     // ---- avvio delle operazioni
     private fun requireRadio(): Boolean {
         if (link == null || !model.connected) {
-            kit.notice(UiKit.Kind.WARN, "Radio non collegata", null,
-                "Collega il cavo USB alla radio, premi «Connetti» in alto e ripeti l'operazione.").button("OK", kit.amber, kit.dark).show()
+            kit.notice(UiKit.Kind.WARN, s(R.string.nolink_t), null,
+                s(R.string.nolink_m)).button(s(R.string.btn_ok), kit.amber, kit.dark).show()
             return false
         }
         if (model.transmitting) {
-            kit.notice(UiKit.Kind.WARN, "Radio in trasmissione", null,
-                "Passa in ricezione (RX/STOP sulla schermata principale) e ripeti l'operazione.").button("OK", kit.amber, kit.dark).show()
+            kit.notice(UiKit.Kind.WARN, s(R.string.intx_t), null,
+                s(R.string.intx_m)).button(s(R.string.btn_ok), kit.amber, kit.dark).show()
             return false
         }
-        if (model.journalBusy) { toast("Un'altra operazione è già in corso"); return false }
+        if (model.journalBusy) { toast(s(R.string.toast_busy)); return false }
         return true
     }
 
@@ -1208,15 +1263,15 @@ class MainActivity : Activity() {
         val l = link ?: return
         journalAction = job.action
         model.journalBusy = true
-        ft8Say("$what in corso… non scollegare il cavo.", kit.amber)
+        ft8Say(s(R.string.job_running, what), kit.amber)
         updateFt8Buttons()
         if (!l.requestJournal(job)) {
             journalAction = null; model.journalBusy = false; updateFt8Buttons()
-            ft8Say("Un'altra operazione è già in corso.", kit.amber)
+            ft8Say(s(R.string.busy_say), kit.amber)
         }
     }
 
-    private fun startSync() { if (requireRadio()) startJournal(JournalJob(JournalAction.SYNC), "Sync") }
+    private fun startSync() { if (requireRadio()) startJournal(JournalJob(JournalAction.SYNC), s(R.string.job_sync)) }
 
     private fun startDownload() {
         if (!requireRadio()) return
@@ -1224,7 +1279,7 @@ class MainActivity : Activity() {
         // fallisce il giornale NON risulta salvato (l'eccezione è riportata come errore) e la cancellazione resta sconsigliata.
         startJournal(JournalJob(JournalAction.DOWNLOAD) { j ->
             val dir = getExternalFilesDir("journal") ?: File(filesDir, "journal")
-            if (!dir.isDirectory && !dir.mkdirs()) throw java.io.IOException("Cartella non scrivibile: $dir")
+            if (!dir.isDirectory && !dir.mkdirs()) throw java.io.IOException(s(R.string.dl_dir_fail, dir.toString()))
             val fmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
             val stamp = fmt.format(Date())
             val adif = Ft8Log.toAdif(j)
@@ -1232,26 +1287,26 @@ class MainActivity : Activity() {
             val adi = File(dir, "g106-ft8-$stamp.adi").apply { writeText(adif.text, Charsets.UTF_8) }
             lastFiles = listOf(adi, json); downloaded = j.records.size
             buildString {
-                append("QSO scaricati: ${j.records.size}.")
-                if (adif.missing > 0) append("\n${adif.missing} QSO senza UTC valido (esportati senza data/ora).")
-                if (adif.estimated > 0) append("\n${adif.estimated} QSO con UTC stimato dall'uptime della radio.")
+                append(s(R.string.dl_count, j.records.size))
+                if (adif.missing > 0) append("\n").append(s(R.string.dl_missing, adif.missing))
+                if (adif.estimated > 0) append("\n").append(s(R.string.dl_estimated, adif.estimated))
             }
-        }, "Download")
+        }, s(R.string.job_dl))
     }
 
     private fun confirmDelete() {
         if (!requireRadio()) return
         val saved = downloaded >= 0 && pendingExport == null
         val state = when {
-            downloaded < 0 -> "ATTENZIONE: in questa sessione non hai ancora scaricato il log. I QSO andrebbero persi per sempre."
-            pendingExport != null -> "Hai scaricato $downloaded QSO ma non li hai ancora salvati in una cartella."
-            else -> "Ultimo download: $downloaded QSO, salvati."
+            downloaded < 0 -> s(R.string.del_nodl)
+            pendingExport != null -> s(R.string.del_pending, downloaded)
+            else -> s(R.string.del_saved, downloaded)
         }
-        kit.Card("Cancellare il log?", "Delete log", titleColor = kit.amber)
-            .add(kit.label("$state\n\nL'operazione cancella TUTTI i QSO FT8 dalla memoria della radio e non si può annullare.", 15f, kit.text))
-            .button("Annulla")
-            .button(if (saved) "Cancella" else "Cancella comunque", kit.red, Color.WHITE) {
-                if (requireRadio()) startJournal(JournalJob(JournalAction.CLEAR), "Cancellazione")
+        kit.Card(s(R.string.del_t), s(R.string.del_sub), titleColor = kit.amber)
+            .add(kit.label(s(R.string.del_m, state), 15f, kit.text))
+            .button(s(R.string.btn_cancel))
+            .button(s(if (saved) R.string.del_btn else R.string.del_btn_anyway), kit.red, Color.WHITE) {
+                if (requireRadio()) startJournal(JournalJob(JournalAction.CLEAR), s(R.string.job_clear))
             }.show()
     }
 
@@ -1262,26 +1317,25 @@ class MainActivity : Activity() {
         updateFt8Buttons()
         if (!ok) {
             val title = when (act) {
-                JournalAction.SYNC -> "Sync non riuscito"
-                JournalAction.DOWNLOAD -> "Download non riuscito"
-                JournalAction.CLEAR -> "Cancellazione non riuscita"
-                null -> "Operazione non riuscita"
+                JournalAction.SYNC -> s(R.string.j_sync_fail)
+                JournalAction.DOWNLOAD -> s(R.string.j_dl_fail)
+                JournalAction.CLEAR -> s(R.string.j_clear_fail)
+                null -> s(R.string.j_op_fail)
             }
-            ft8Say("Errore: $message", kit.errColor)
-            if (act != null) kit.notice(UiKit.Kind.ERROR, title, null, message).button("Chiudi", kit.amber, kit.dark).show()
+            ft8Say(s(R.string.j_error, message), kit.errColor)
+            if (act != null) kit.notice(UiKit.Kind.ERROR, title, null, message).button(s(R.string.btn_close), kit.amber, kit.dark).show()
             return
         }
         when (act) {
             JournalAction.SYNC -> {
                 ft8Say(message, kit.okColor)
-                kit.notice(UiKit.Kind.OK, "Sync completato", "Sync successfully", message).button("OK", kit.amber, kit.dark).show()
+                kit.notice(UiKit.Kind.OK, s(R.string.j_sync_ok), s(R.string.sub_sync_ok).ifEmpty { null }, message).button(s(R.string.btn_ok), kit.amber, kit.dark).show()
             }
             JournalAction.CLEAR -> {
                 downloaded = -1; lastFiles = emptyList(); pendingExport = null
-                ft8Say("Log eliminato.", kit.okColor)
-                kit.notice(UiKit.Kind.OK, "Log eliminato", "Delete log success",
-                    "La memoria QSO FT8 della radio è stata svuotata.\nRicordati di fare di nuovo «Sync» prima dei prossimi QSO.")
-                    .button("OK", kit.amber, kit.dark).show()
+                ft8Say(s(R.string.j_cleared_say), kit.okColor)
+                kit.notice(UiKit.Kind.OK, s(R.string.j_cleared_t), s(R.string.sub_cleared).ifEmpty { null }, s(R.string.j_cleared_m))
+                    .button(s(R.string.btn_ok), kit.amber, kit.dark).show()
             }
             JournalAction.DOWNLOAD -> finishDownload(message)
             null -> {}
@@ -1291,20 +1345,20 @@ class MainActivity : Activity() {
     private fun finishDownload(message: String) {
         val n = downloaded
         if (n <= 0) {
-            ft8Say("Il log della radio è vuoto.", kit.dim)
-            kit.notice(UiKit.Kind.INFO, "Nessun QSO nel log", null, "Il giornale FT8 della radio è vuoto: non c'è nulla da salvare.")
-                .button("OK", kit.amber, kit.dark).show()
+            ft8Say(s(R.string.dl_empty_say), kit.dim)
+            kit.notice(UiKit.Kind.INFO, s(R.string.dl_empty_t), null, s(R.string.dl_empty_m))
+                .button(s(R.string.btn_ok), kit.amber, kit.dark).show()
             return
         }
-        ft8Say("$message Salvataggio…", kit.cyan)
+        ft8Say(s(R.string.dl_saving, message), kit.cyan)
         val tree = savedTree()
         if (tree != null) { saveToTree(tree, lastFiles); return }
         // nessuna cartella scelta: la si chiede subito, con una breve spiegazione
         pendingExport = lastFiles
-        kit.Card("Scegli la cartella", "$n QSO scaricati")
-            .add(kit.label("Ora scegli dove salvare i file (ADIF .adi e backup .json).\n\nSe Android non permette la cartella «Download» o la radice della memoria, scegli o crea una sottocartella, ad esempio «Documenti/FT8». La scelta viene ricordata.", 15f, kit.text))
-            .button("Più tardi") { ft8Say("QSO scaricati ma non ancora salvati in una cartella.", kit.amber) }
-            .button("Scegli cartella", kit.amber, kit.dark) { pickFolder() }.show()
+        kit.Card(s(R.string.pick_t), s(R.string.pick_sub, n))
+            .add(kit.label(s(R.string.pick_m), 15f, kit.text))
+            .button(s(R.string.pick_later)) { ft8Say(s(R.string.pending_say), kit.amber) }
+            .button(s(R.string.pick_btn), kit.amber, kit.dark) { pickFolder() }.show()
     }
 
     // ---- scelta cartella e salvataggio (Storage Access Framework)
@@ -1318,14 +1372,14 @@ class MainActivity : Activity() {
     private fun folderName(uri: Uri): String {
         val id = try { Uri.decode(DocumentsContract.getTreeDocumentId(uri)) } catch (_: Exception) { return uri.toString() }
         val vol = id.substringBefore(':'); val path = id.substringAfter(':', "")
-        val base = if (vol == "primary") "Memoria interna" else "Scheda SD"
+        val base = s(if (vol == "primary") R.string.folder_internal else R.string.folder_sd)
         return if (path.isEmpty()) base else "$base/$path"
     }
 
     private fun refreshFolderLabel() {
         val t = savedTree()
-        ft8FolderView.text = if (t != null) "Cartella di salvataggio: ${folderName(t)}" else "Cartella di salvataggio: da scegliere al primo download"
-        ft8FolderBtn.text = if (t != null) "Cambia" else "Scegli"
+        ft8FolderView.text = if (t != null) s(R.string.folder_label, folderName(t)) else s(R.string.folder_none)
+        ft8FolderBtn.text = s(if (t != null) R.string.ft8_change else R.string.ft8_choose)
     }
 
     private fun pickFolder() {
@@ -1334,8 +1388,8 @@ class MainActivity : Activity() {
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
         try { startActivityForResult(i, REQ_FOLDER) }
         catch (e: Exception) {
-            kit.notice(UiKit.Kind.ERROR, "Selettore cartelle non disponibile", null, "Impossibile aprire il selettore di cartelle: ${e.message}")
-                .button("Chiudi", kit.amber, kit.dark).show()
+            kit.notice(UiKit.Kind.ERROR, s(R.string.folder_picker_na), null, s(R.string.folder_picker_m, e.message ?: e.toString()))
+                .button(s(R.string.btn_close), kit.amber, kit.dark).show()
         }
     }
 
@@ -1348,10 +1402,10 @@ class MainActivity : Activity() {
         if (uri == null) {
             val files = pendingExport
             if (files != null) {
-                ft8Say("QSO scaricati ma non ancora salvati in una cartella.", kit.amber)
-                kit.notice(UiKit.Kind.WARN, "Cartella non scelta", null,
-                    "I QSO sono stati scaricati ma non sono ancora nella cartella scelta da te.\nCopia di sicurezza nella memoria dell'app:\n${files.firstOrNull()?.parent ?: ""}")
-                    .button("Più tardi").button("Scegli cartella", kit.amber, kit.dark) { pickFolder() }.show()
+                ft8Say(s(R.string.pending_say), kit.amber)
+                kit.notice(UiKit.Kind.WARN, s(R.string.nofolder_t), null,
+                    s(R.string.nofolder_m, files.firstOrNull()?.parent ?: ""))
+                    .button(s(R.string.pick_later)).button(s(R.string.pick_btn), kit.amber, kit.dark) { pickFolder() }.show()
             }
             return
         }
@@ -1361,11 +1415,11 @@ class MainActivity : Activity() {
         prefs.edit().putString("ft8_dir", uri.toString()).apply()
         refreshFolderLabel()
         val files = pendingExport
-        if (files != null) saveToTree(uri, files) else toast("Cartella impostata: ${folderName(uri)}")
+        if (files != null) saveToTree(uri, files) else toast(s(R.string.toast_folder_set, folderName(uri)))
     }
 
     private fun saveToTree(tree: Uri, files: List<File>) {
-        ft8Say("Salvataggio in corso…", kit.cyan)
+        ft8Say(s(R.string.save_progress), kit.cyan)
         Thread {
             var names: List<String> = emptyList(); var error: String? = null
             try { names = copyToTree(tree, files) } catch (e: Exception) { error = e.message ?: e.toString() }
@@ -1374,17 +1428,17 @@ class MainActivity : Activity() {
                     pendingExport = null
                     val n = downloaded
                     log("Download salvato in ${folderName(tree)}: ${names.joinToString()}")
-                    ft8Say("Download completato: $n QSO salvati.", kit.okColor)
-                    kit.notice(UiKit.Kind.OK, "Download completato", "Download success",
-                        "$n QSO salvati nella cartella\n«${folderName(tree)}»:\n" + names.joinToString("\n") { "• $it" })
-                        .button("OK", kit.amber, kit.dark).show()
+                    ft8Say(s(R.string.dl_done_say, n), kit.okColor)
+                    kit.notice(UiKit.Kind.OK, s(R.string.dl_done_t), s(R.string.sub_dl_ok).ifEmpty { null },
+                        s(R.string.dl_done_m, n, folderName(tree), names.joinToString("\n") { "• $it" }))
+                        .button(s(R.string.btn_ok), kit.amber, kit.dark).show()
                 } else {
                     pendingExport = files
                     log("Salvataggio nella cartella non riuscito: $error")
-                    ft8Say("Salvataggio non riuscito.", kit.errColor)
-                    kit.notice(UiKit.Kind.ERROR, "Salvataggio non riuscito", null,
-                        "I QSO sono stati scaricati ma non salvati nella cartella: $error\n\nCopia di sicurezza nella memoria dell'app:\n${files.firstOrNull()?.parent ?: ""}")
-                        .button("Chiudi").button("Altra cartella", kit.amber, kit.dark) { pickFolder() }.show()
+                    ft8Say(s(R.string.save_fail_say), kit.errColor)
+                    kit.notice(UiKit.Kind.ERROR, s(R.string.save_fail_t), null,
+                        s(R.string.save_fail_m, error ?: "", files.firstOrNull()?.parent ?: ""))
+                        .button(s(R.string.btn_close)).button(s(R.string.btn_other_folder), kit.amber, kit.dark) { pickFolder() }.show()
                 }
             }
         }.start()
@@ -1396,15 +1450,56 @@ class MainActivity : Activity() {
         for (f in files) {
             val mime = if (f.name.endsWith(".json")) "application/json" else "application/octet-stream"
             val doc = DocumentsContract.createDocument(contentResolver, parent, mime, f.name)
-                ?: throw java.io.IOException("impossibile creare ${f.name}")
+                ?: throw java.io.IOException(s(R.string.io_create_fail, f.name))
             contentResolver.openOutputStream(doc)?.use { it.write(f.readBytes()) }
-                ?: throw java.io.IOException("scrittura non riuscita: ${f.name}")
+                ?: throw java.io.IOException(s(R.string.io_write_fail, f.name))
             names.add(f.name)
         }
         return names
     }
 
     private companion object {
+        private class Tr(val rx: Regex, val id: Int)
+        /** Messaggi italiani che arrivano dal core o dal DX-Cluster: nella lingua scelta si mostrano tradotti (la logica non cambia). */
+        val TR = listOf(
+        Tr(Regex("^rete non disponibile$", RegexOption.DOT_MATCHES_ALL), R.string.e_net),
+        Tr(Regex("^il server non risponde \\(timeout\\)$", RegexOption.DOT_MATCHES_ALL), R.string.e_timeout),
+        Tr(Regex("^risposta in formato non riconosciuto$", RegexOption.DOT_MATCHES_ALL), R.string.e_format),
+        Tr(Regex("^errore di rete$", RegexOption.DOT_MATCHES_ALL), R.string.e_neterr),
+        Tr(Regex("^Coda comandi piena\\. Ripetere il comando\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_queue_full),
+        Tr(Regex("^Negoziazione velocita' G106…$", RegexOption.DOT_MATCHES_ALL), R.string.c_negotiate),
+        Tr(Regex("^Firmware senza accelerazione automatica: resto a 115200\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_autospeed),
+        Tr(Regex("^Verifica firmware…$", RegexOption.DOT_MATCHES_ALL), R.string.c_check_fw),
+        Tr(Regex("^Firmware vecchio: disponibili panorama e frequenza\\. Per il controllo completo installare PC CONTROL\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_old_fw),
+        Tr(Regex("^Comando (.+?) rifiutato: controllare modo e stato della radio\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_cmd_rejected),
+        Tr(Regex("^Sintonia non disponibile: fermare TX, beacon o FT8 interno\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_tune_na),
+        Tr(Regex("^Risposta UART non valida\\. Controllare la velocita' seriale\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_uart_invalid),
+        Tr(Regex("^Risposta UART corrotta$", RegexOption.DOT_MATCHES_ALL), R.string.c_uart_corrupt),
+        Tr(Regex("^Timeout risposta radio\\. Controllare porta/CAT SPEED e uscire da FT8\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_radio_timeout),
+        Tr(Regex("^Uscire da FT8 / FT8 MESSAGE e fermare la trasmissione, poi riprovare\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_ft8_busy),
+        Tr(Regex("^Nessuna conferma dell'ora$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_time_ack),
+        Tr(Regex("^Record FT8 non valido \\((.+?)\\); scaricare di nuovo\\. Nessun log e' stato cancellato\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_bad_record),
+        Tr(Regex("^Intestazione giornale ripetuta$", RegexOption.DOT_MATCHES_ALL), R.string.c_hdr_repeated),
+        Tr(Regex("^Protocollo giornale radio non supportato$", RegexOption.DOT_MATCHES_ALL), R.string.c_proto_unsupported),
+        Tr(Regex("^Intestazione giornale non valida$", RegexOption.DOT_MATCHES_ALL), R.string.c_hdr_invalid),
+        Tr(Regex("^Intestazione giornale mancante$", RegexOption.DOT_MATCHES_ALL), R.string.c_hdr_missing),
+        Tr(Regex("^Record duplicato$", RegexOption.DOT_MATCHES_ALL), R.string.c_rec_dup),
+        Tr(Regex("^Numero record incoerente$", RegexOption.DOT_MATCHES_ALL), R.string.c_rec_count),
+        Tr(Regex("^Scaricamento incompleto; riprovare$", RegexOption.DOT_MATCHES_ALL), R.string.c_dl_incomplete),
+        Tr(Regex("^Scaricamento interrotto$", RegexOption.DOT_MATCHES_ALL), R.string.c_dl_interrupted),
+        Tr(Regex("^errore$", RegexOption.DOT_MATCHES_ALL), R.string.c_error),
+        Tr(Regex("^Nessuna risposta CAT a 115200\\. Controllare CAT ON, velocita' e collegamento\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_cat),
+        Tr(Regex("^La radio non ha confermato il passaggio a 230400\\. Riconnettersi\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_230400),
+        Tr(Regex("^Nessuna conferma a 230400\\. La radio tornera' da sola a 115200\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_230400_ack),
+        Tr(Regex("^La radio non ha confermato la pausa del panorama\\. Riconnettersi\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_pause),
+        Tr(Regex("^Protocollo panorama incompatibile \\((.+?)\\)$", RegexOption.DOT_MATCHES_ALL), R.string.c_proto_incompat),
+        Tr(Regex("^Nessuna risposta del panorama\\. Serve il firmware PC CONTROL, CAT ON e la stessa velocita'\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_pan),
+        Tr(Regex("^Nessuna risposta valida dalla radio da (.+?) s\\. Controllare cavo, alimentazione e CAT\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_silence),
+        Tr(Regex("^Nessuno stato di frequenza dalla radio\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_freq),
+        Tr(Regex("^Ora impostata: (.+?) UTC\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_time_set),
+        Tr(Regex("^Giornale cancellato\\. Reimpostare l'UTC prima dei prossimi QSO\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_cleared),
+        Tr(Regex("^Passare in ricezione e ripetere l'operazione\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_to_rx),
+        )
         const val ACTION_USB_PERMISSION = "it.g106.scope.USB_PERMISSION"
         const val BASE_BAUD = RadioLink.BASE_BAUD
         const val REQ_FOLDER = 2

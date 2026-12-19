@@ -128,6 +128,9 @@ data class QsoDraft(
     val epochSec: Long? = null,
 )
 
+/** Esito di [Logbook.dupe]: [sameBand] = già collegata sulla banda in uso; [otherBands] = le altre bande (note) su cui lo è. */
+data class Dupe(val sameBand: Boolean, val otherBands: List<String>)
+
 class Operation(val id: Long, var name: String, val day: String, val auto: Boolean, val qsos: MutableList<Qso> = ArrayList()) {
     val greenCount get() = qsos.count { it.role == QsoRole.ACTIVATION }
 }
@@ -193,6 +196,26 @@ class Logbook {
     }
 
     fun operation(id: Long) = operations.firstOrNull { it.id == id }
+
+    /**
+     * Controllo «già collegato» (solo informativo): la stazione [call] (nominativo base, quindi anche /P e /M) è già nei QSO
+     * dell'operazione [opId] (0 = quella corrente) e su quali bande? [band] = banda in uso ("" se ignota); [excludeId] = QSO in modifica.
+     * Ritorna null se non risulta collegata (o se non c'è ancora nessuna operazione).
+     */
+    fun dupe(nowSec: Long, call: String, band: String, opId: Long = 0L, excludeId: Long = 0L): Dupe? {
+        val op = (if (opId != 0L) operation(opId) else current(nowSec)) ?: return null
+        val key = Spots.baseCall(cleanCall(call))
+        if (key.length < 3) return null
+        val bands = ArrayList<String>()
+        var same = false
+        for (q in op.qsos) {
+            if (q.id == excludeId || Spots.baseCall(q.call) != key) continue
+            if (band.isNotEmpty() && q.band == band) same = true
+            else if (q.band.isNotEmpty() && q.band !in bands) bands.add(q.band)
+        }
+        if (same || bands.isNotEmpty() || op.qsos.any { it.id != excludeId && Spots.baseCall(it.call) == key }) return Dupe(same, bands)
+        return null
+    }
 
     // ------------------------------------------------------------------ QSO
     /** Salva un QSO nell'operazione corrente (creandola se serve) con il ruolo e le referenze attivi adesso. */

@@ -55,6 +55,10 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     var stepHz: () -> Int = { 100 }
     var onTune: ((Int) -> Unit)? = null
     var onHint: ((String?) -> Unit)? = null
+    /** Testi nella lingua scelta (impostati da MainActivity): suggerimento di rilascio e «ora» / «N min fa» del riquadro spot. */
+    var hintRelease = "rilascia per sintonizzare"
+    var txtNow = "ora"
+    var txtAgo = "%d min fa"
     /** Frequenza (già agganciata al passo o allo spot) sotto il dito durante il trascinamento; null quando finisce. Non invia comandi. */
     var onDrag: ((Int?) -> Unit)? = null
 
@@ -338,7 +342,7 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         val w0 = bigFill.measureText(s.call)
         if (w0 > maxW) { size *= maxW / w0; bigFill.textSize = size }
         bigStroke.textSize = size
-        val detail = s.detail(System.currentTimeMillis() / 1000)
+        val detail = s.detail(System.currentTimeMillis() / 1000, txtNow, txtAgo)
         val dSize = (size * 0.4f).coerceIn(10 * d, 14 * d)
         markText.textSize = dSize
         val dw = markText.measureText(detail)
@@ -450,8 +454,8 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         }
         onHint?.invoke(when {
             f == null -> null
-            spot != null -> "${spot.call} · ${tagText(spot)}· rilascia per sintonizzare"
-            else -> "${Protocol.formatFrequency(f)} Hz · rilascia per sintonizzare"
+            spot != null -> "${spot.call} · ${tagText(spot)}$hintRelease"
+            else -> "${Protocol.formatFrequency(f)} Hz · $hintRelease"
         })
         onDrag?.invoke(f)
         invalidate()

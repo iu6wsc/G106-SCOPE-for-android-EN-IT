@@ -21,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import g106.core.Adif
 import g106.core.Bands
+import g106.core.Dupe
 import g106.core.LogModes
 import g106.core.Logbook
 import g106.core.ModeSel
@@ -69,7 +70,8 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private val nameFile = File(a.filesDir, "names.json")
     private val lb: Logbook = load()
     private val names: NameBook = loadNames()
-    private val lookup = NameLookup()
+    private val prefs = a.getSharedPreferences("g106scope", Context.MODE_PRIVATE)
+    private val lookup = NameLookup(prefs)
     private var dirty = false
 
     private fun now() = System.currentTimeMillis() / 1000
@@ -143,6 +145,8 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private val callEdit = EditText(a)
     private val refEdit = EditText(a)
     private val nameView = TextView(a)
+    private val dupeView = TextView(a)
+    private val nameRow = LinearLayout(a)
     private val infoView = TextView(a)
     private val sentBox = TextView(a)
     private val rcvdBox = TextView(a)
@@ -164,6 +168,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private var nameKey = ""
     private var nameText = ""
     private var nameUser = false
+    private var nameBusy = false
     private val nameDebounce = Runnable { syncName() }
     private val sized = ArrayList<Triple<View, Int, Int>>()
 
@@ -201,6 +206,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             override fun afterTextChanged(s: Editable?) {
                 if (settingText) return
                 if (suggestion) { suggestion = false; callEdit.setTextColor(kit.text) }
+                updateDupe()
                 // il nome si cerca quando ci si ferma di scrivere, non a ogni tasto
                 callEdit.removeCallbacks(nameDebounce); callEdit.postDelayed(nameDebounce, 700)
             }
@@ -211,6 +217,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         nameView.textSize = 11f; nameView.maxLines = 1; nameView.isClickable = true
         nameView.setPadding(px(10), 0, px(10), 0); nameView.gravity = Gravity.CENTER_VERTICAL
         nameView.setOnClickListener { askName() }
+        dupeView.textSize = 10.5f; dupeView.typeface = Typeface.DEFAULT_BOLD; dupeView.maxLines = 1; dupeView.gravity = Gravity.CENTER
+        dupeView.setPadding(px(7), 0, px(7), 0); dupeView.visibility = View.GONE
+        dupeView.setTooltipText(s(R.string.lb_dupe_tip))
         infoView.textSize = 12f; infoView.setTextColor(kit.dim); infoView.gravity = Gravity.CENTER_VERTICAL or Gravity.END
         infoView.setPadding(px(6), 0, px(2), 0); infoView.isClickable = true
         infoView.setOnClickListener { chooseMode() }
@@ -249,7 +258,10 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             for ((i, c) in chips.withIndex()) addView(c.sz(38, 34), kit.lp(0, kit.h(38), 1f, r = if (i == chips.size - 1) 0 else gap))
         }
         panel.addView(row1, kit.lp(kit.MATCH, kit.WRAP))
-        panel.addView(nameView.sz(18, 16), kit.lp(kit.MATCH, kit.h(18)))        // il nome sta subito sotto il nominativo
+        // sotto il nominativo: a sinistra il nome (piccolo), a destra l'eventuale avviso «già collegato» (compatto, solo informativo)
+        nameRow.orientation = LinearLayout.HORIZONTAL; nameRow.gravity = Gravity.CENTER_VERTICAL
+        nameRow.addView(nameView, kit.lp(0, kit.MATCH, 1f)); nameRow.addView(dupeView, kit.lp(kit.WRAP, kit.h(15)))
+        panel.addView(nameRow.sz(18, 16), kit.lp(kit.MATCH, kit.h(18)))
         panel.addView(row2, kit.lp(kit.MATCH, kit.WRAP, t = px(2)))
         panel.addView(row3, kit.lp(kit.MATCH, kit.WRAP, t = gap))
         quickButton.sz(34, 30)
@@ -321,7 +333,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
 
     // ---- nome dell'operatore (solo visualizzazione)
     private fun renderName() {
-        if (nameText.isEmpty()) {
+        if (nameText.isEmpty() && nameBusy) {
+            nameView.text = s(R.string.lb_name_searching); nameView.setTextColor(Color.argb(120, 150, 170, 195))
+        } else if (nameText.isEmpty()) {
             nameView.text = s(R.string.lb_name_add); nameView.setTextColor(Color.argb(150, 150, 170, 195))
         } else {
             nameView.text = nameText; nameView.setTextColor(Color.rgb(176, 196, 220))
@@ -335,15 +349,55 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         val call = callOf(callEdit)
         val key = if (Logbook.isValidCall(call)) Spots.baseCall(call) else ""
         if (key == nameKey) return
-        nameKey = key; nameUser = false
+        nameKey = key; nameUser = false; nameBusy = false
         nameText = if (key.isEmpty()) "" else names.get(call) ?: ""
-        renderName()
-        if (key.isNotEmpty() && nameText.isEmpty() && lb.nameLookup) {
-            lookup.fetch(key) { found ->
-                names.put(call, found, now()); persistNames()
-                if (key == nameKey && !nameUser) { nameText = found; renderName() }
+        // il cluster a volte dichiara il nome nel commento («op Mario»): se c'è si usa subito, senza rete
+        if (key.isNotEmpty() && nameText.isEmpty()) {
+            val sp = quickSpot
+            if (sp != null && NameLookup.keyOf(sp.call) == key) NameBook.fromComment(sp.comment)?.let { c ->
+                nameText = c; names.put(call, c, now()); persistNames()
             }
         }
+        renderName()
+        if (key.isNotEmpty() && nameText.isEmpty() && lb.nameLookup) {
+            nameBusy = lookup.fetch(key) { found ->
+                if (found != null) { names.put(call, found, now()); persistNames() }
+                if (key == nameKey) {
+                    nameBusy = false
+                    if (found != null && !nameUser) nameText = found
+                    renderName()
+                }
+            }
+            if (nameBusy) renderName()
+        }
+    }
+
+    // ---- avviso «già collegato» (solo informativo, mai blocca il salvataggio)
+    private fun bandText(b: String) = b.lowercase()
+
+    /** Testo compatto dell'avviso: «DUPE 20m» (stessa banda) oppure «Già 40m,15m» / «WKD 40m,15m» (altre bande). */
+    private fun dupeText(d: Dupe, band: String): String = when {
+        d.sameBand -> s(R.string.lb_dupe_same, bandText(band))
+        d.otherBands.isEmpty() -> s(R.string.lb_dupe_any)
+        else -> s(R.string.lb_dupe_other, d.otherBands.take(2).joinToString(",") { bandText(it) } +
+            if (d.otherBands.size > 2) " +${d.otherBands.size - 2}" else "")
+    }
+
+    /** Colori dell'avviso: stessa banda = ambra ben visibile, altra banda = grigio-azzurro discreto. */
+    private fun styleDupe(tv: TextView, d: Dupe?, band: String) {
+        if (d == null) { tv.visibility = View.GONE; return }
+        val txt = dupeText(d, band)
+        if (tv.visibility == View.VISIBLE && tv.text.toString() == txt) return   // invariato: niente lavoro a 10 Hz
+        tv.text = txt
+        if (d.sameBand) { tv.setTextColor(kit.dark); tv.background = kit.rounded(kit.amber, 6) }
+        else { tv.setTextColor(Color.rgb(150, 190, 215)); tv.background = kit.rounded(kit.rowBg, 6, kit.panelHi) }
+        tv.visibility = View.VISIBLE
+    }
+
+    private fun updateDupe() {
+        val call = callOf(callEdit)
+        val band = Bands.of(host.dialHz())
+        styleDupe(dupeView, if (Logbook.isValidCall(call)) lb.dupe(now(), call, band) else null, band)
     }
 
     private fun askName() {
@@ -370,6 +424,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         val t = if (hz <= 0) s(R.string.lb_info_nolink)
         else s(R.string.lb_info_fmt, Logbook.mhzText(hz), m.label, Bands.of(hz).ifEmpty { "—" })
         if (infoView.text.toString() != t) infoView.text = t
+        updateDupe()
         infoView.setTextColor(if (hz <= 0) kit.amber else kit.dim)
     }
 
@@ -389,7 +444,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         shownKind = LogModes.rstKind(currentMode())
         rstSent = shownKind.default; rstRcvd = shownKind.default
         applyKind(); updateBoxes()
-        nameKey = ""; nameText = ""; nameUser = false; renderName(); syncName()
+        nameKey = ""; nameText = ""; nameUser = false; nameBusy = false; renderName(); syncName(); updateDupe()
         quickOpen = true
         panel.visibility = View.VISIBLE
         tick()
@@ -556,6 +611,29 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             card.add(nseg, kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
             nselect(if (lb.nameLookup) 1 else 0)
             if (lb.nameLookup) card.add(kit.label(s(R.string.lb_names_note), 11f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+            if (lb.nameLookup) {
+                card.add(kit.label(s(R.string.lb_cb_t), 13f, kit.text), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
+                val prov = prefs.getString(NameLookup.PREF_PROVIDER, "") ?: ""
+                val (cseg, cselect) = kit.segmented(listOf(s(R.string.lb_cb_none), s(R.string.lb_cb_qrz), s(R.string.lb_cb_hamqth))) { i ->
+                    prefs.edit().putString(NameLookup.PREF_PROVIDER, listOf(NameLookup.PROV_NONE, NameLookup.PROV_QRZ, NameLookup.PROV_HAMQTH)[i]).apply()
+                    lookup.reset(); fill()
+                }
+                card.add(cseg, kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+                cselect(when (prov) { NameLookup.PROV_QRZ -> 1; NameLookup.PROV_HAMQTH -> 2; else -> 0 })
+                if (prov == NameLookup.PROV_QRZ || prov == NameLookup.PROV_HAMQTH) {
+                    val u = field(s(R.string.lb_cb_user), prefs.getString(NameLookup.PREF_USER, "") ?: "", false) {
+                        prefs.edit().putString(NameLookup.PREF_USER, it.trim()).apply(); lookup.reset()
+                    }
+                    u.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    val pw = field(s(R.string.lb_cb_pass), prefs.getString(NameLookup.PREF_PASS, "") ?: "", false) {
+                        prefs.edit().putString(NameLookup.PREF_PASS, it).apply(); lookup.reset()
+                    }
+                    pw.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    card.add(u, kit.lp(kit.MATCH, kit.h(46), t = px(6)))
+                    card.add(pw, kit.lp(kit.MATCH, kit.h(46), t = px(6)))
+                    card.add(kit.label(s(R.string.lb_cb_note), 11f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+                }
+            }
             card.add(kit.pill(s(R.string.lb_names_clear, names.size), kit.rowBg, kit.text, 14f).apply {
                 setOnClickListener { names.clear(); persistNames(); host.toast(s(R.string.lb_names_cleared)); fill() }
             }, kit.lp(kit.MATCH, kit.h(44), t = px(8)))
@@ -696,6 +774,13 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) { if (!settingName) nameTyped = true }
         })
+        val dupeLbl = TextView(a).apply { textSize = 11f; typeface = Typeface.DEFAULT_BOLD; setPadding(px(8), px(1), px(8), px(1)); visibility = View.GONE }
+        fun editDupe() {
+            val call = Logbook.cleanCall(callF.text.toString())
+            val hz = try { Protocol.parseFrequency(freqF.text.toString().trim()) } catch (_: Exception) { 0 }
+            val band = Bands.of(hz)
+            styleDupe(dupeLbl, if (Logbook.isValidCall(call)) lb.dupe(now(), call, band, opId, existing?.id ?: 0L) else null, band)
+        }
         var lastKey = ""
         val nameCheck = Runnable {
             val call = Logbook.cleanCall(callF.text.toString())
@@ -704,16 +789,24 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
                 lastKey = key
                 val known = if (key.isEmpty()) null else names.get(call)
                 settingName = true; nameF.setText(known ?: ""); settingName = false
-                if (key.isNotEmpty() && known == null && lb.nameLookup) lookup.fetch(key) { found ->
-                    names.put(call, found, now()); persistNames()
-                    if (!nameTyped && nameF.text.isEmpty() && key == lastKey) { settingName = true; nameF.setText(found); settingName = false }
+                if (key.isNotEmpty() && known == null && lb.nameLookup) {
+                    if (lookup.fetch(key) { found ->
+                        if (found != null) { names.put(call, found, now()); persistNames() }
+                        nameF.hint = s(R.string.lb_name_hint)
+                        if (found != null && !nameTyped && nameF.text.isEmpty() && key == lastKey) { settingName = true; nameF.setText(found); settingName = false }
+                    }) nameF.hint = s(R.string.lb_name_searching)
                 }
             }
         }
         callF.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) { callF.removeCallbacks(nameCheck); callF.postDelayed(nameCheck, 700) }
+            override fun afterTextChanged(s: Editable?) { editDupe(); callF.removeCallbacks(nameCheck); callF.postDelayed(nameCheck, 700) }
+        })
+        freqF.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { editDupe() }
         })
 
         fun pair(l1: String, v1: View, l2: String, v2: View) = LinearLayout(a).apply {
@@ -722,6 +815,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         }
         val card = kit.Card(s(if (existing == null) R.string.lb_ed_new else R.string.lb_ed_edit), s(R.string.lb_ed_sub))
         card.add(labeled(s(R.string.lb_ed_call), callF), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+        card.add(dupeLbl, kit.lp(kit.WRAP, kit.WRAP, t = px(3)))
         card.add(labeled(s(R.string.lb_ed_name), nameF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
         card.add(pair(s(R.string.lb_ed_freq), freqF, s(R.string.lb_ed_mode), modeBtn), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
         card.add(pair(s(R.string.lb_ed_rs), rsF, s(R.string.lb_ed_rr), rrF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
@@ -729,6 +823,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         card.add(pair(s(R.string.lb_ed_date), dateF, s(R.string.lb_ed_time), timeF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
         if (existing != null) card.add(kit.label(s(R.string.lb_ed_role, roleLabel(existing.role)), 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
 
+        editDupe()
         card.button(s(R.string.btn_cancel))
         if (existing != null) card.button(s(R.string.lb_delete), kit.red, Color.WHITE, dismiss = false) {
             lb.deleteQso(opId, existing.id); persist(); card.dismiss(); changed()

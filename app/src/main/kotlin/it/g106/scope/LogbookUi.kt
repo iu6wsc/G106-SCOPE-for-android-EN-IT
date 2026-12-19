@@ -24,6 +24,7 @@ import g106.core.Bands
 import g106.core.LogModes
 import g106.core.Logbook
 import g106.core.ModeSel
+import g106.core.NameBook
 import g106.core.Operation
 import g106.core.Protocol
 import g106.core.Qso
@@ -32,6 +33,7 @@ import g106.core.QsoRole
 import g106.core.RstKind
 import g106.core.Spot
 import g106.core.SpotTag
+import g106.core.Spots
 import java.io.File
 import java.util.Locale
 
@@ -39,9 +41,12 @@ import java.util.Locale
  * Logbook di campo: pannello rapido in basso (apertura automatica in TX su uno spot o a mano con «＋ Log»), schermata
  * «Logbook» del menu (TX trigger, Mia attivazione / Hunter, operazioni, elenco QSO con modifica ed eliminazione) ed
  * esportazione ADIF (condivisione Android o salvataggio su file). Le regole sono nel core ([Logbook], [Adif]):
- * qui ci sono solo viste e file. Tutto gira sul thread UI.
+ * qui ci sono solo viste e file. Tutto gira sul thread UI. I testi vengono da [Lang] (italiano / inglese).
+ *
+ * Il nome dell'operatore è solo un'etichetta di supporto: sta in una cache a parte ([NameBook], names.json) e non entra mai
+ * nel QSO, nel file del Logbook né nell'ADIF.
  */
-class LogbookUi(private val a: Activity, private val kit: UiKit, private val host: Host) {
+class LogbookUi(private val a: Activity, private val kit: UiKit, private val host: Host, private val lang: Lang) {
 
     /** Quello che serve sapere dalla schermata principale. */
     interface Host {
@@ -56,9 +61,15 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         fun log(text: String)
     }
 
+    private fun s(id: Int): String = lang.s(id)
+    private fun s(id: Int, vararg args: Any): String = lang.s(id, *args)
+
     // ------------------------------------------------------------------ dati
     private val file = File(a.filesDir, "logbook.json")
+    private val nameFile = File(a.filesDir, "names.json")
     private val lb: Logbook = load()
+    private val names: NameBook = loadNames()
+    private val lookup = NameLookup()
     private var dirty = false
 
     private fun now() = System.currentTimeMillis() / 1000
@@ -76,39 +87,67 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         }
     }
 
+    private fun loadNames(): NameBook = try {
+        if (nameFile.exists()) NameBook.fromJson(nameFile.readText(Charsets.UTF_8)) else NameBook()
+    } catch (_: Exception) {
+        NameBook()   // la rubrica dei nomi è solo una comodità: se è rovinata si riparte vuoti
+    }
+
+    private fun writeAtomic(target: File, text: String) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.delete()
+            if (!tmp.renameTo(target)) throw java.io.IOException("rinomina non riuscita")
+        }
+    }
+
     private fun persist() {
         dirty = false
         try {
-            val tmp = File(a.filesDir, "logbook.json.tmp")
-            tmp.writeText(lb.toJson(), Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                if (!tmp.renameTo(file)) throw java.io.IOException("rinomina non riuscita")
-            }
+            writeAtomic(file, lb.toJson())
         } catch (e: Exception) {
             host.log("Logbook: salvataggio non riuscito: ${e.message}")
-            host.toast("Logbook: salvataggio non riuscito")
+            host.toast(s(R.string.lb_persist_fail))
         }
+    }
+
+    private fun persistNames() {
+        try { writeAtomic(nameFile, names.toJson()) } catch (e: Exception) { host.log("Rubrica nomi: salvataggio non riuscito: ${e.message}") }
     }
 
     /** Scrive su disco le modifiche rimaste in memoria (campi di testo): chiamato quando l'app va in background. */
     fun flush() { if (dirty) persist() }
 
-    /** Testo per la voce di menu. */
-    fun summary(): String = lb.summary(now())
+    // ------------------------------------------------------------------ testi derivati dal core
+    private fun roleLabel(r: QsoRole) = s(if (r == QsoRole.ACTIVATION) R.string.lb_role_act else R.string.lb_role_hunt)
+
+    /** Nome dell'operazione nella lingua scelta («Operazione 2026-12-17 (2)» / «Session 2026-12-17 (2)»). */
+    private fun opTitle(op: Operation): String {
+        val p = Logbook.parseOpName(op.name) ?: return op.name
+        return s(R.string.lb_op_name, p.first) + if (p.second > 1) " (${p.second})" else ""
+    }
+
+    /** Riga per la voce di menu: ruolo, trigger e QSO di oggi. */
+    fun summary(): String {
+        val n = lb.current(now())?.qsos?.size ?: 0
+        return s(R.string.lb_summary, roleLabel(if (lb.activation) QsoRole.ACTIVATION else QsoRole.HUNTER),
+            s(if (lb.txTrigger) R.string.on_label else R.string.off_label), n)
+    }
 
     // ================================================================== PANNELLO RAPIDO
     val panel = LinearLayout(a)
     /** Tastino discreto per aprire a mano il log rapido (va nella riga sotto lo scope). */
-    val quickButton: Button = kit.pill("＋ Log", kit.panel, kit.cyan, 12f).apply { setOnClickListener { openManual() } }
+    val quickButton: Button = kit.pill(s(R.string.lb_quick_btn), kit.panel, kit.cyan, 12f).apply { setOnClickListener { openManual() } }
 
     private val callEdit = EditText(a)
     private val refEdit = EditText(a)
+    private val nameView = TextView(a)
     private val infoView = TextView(a)
     private val sentBox = TextView(a)
     private val rcvdBox = TextView(a)
     private val chips = ArrayList<Button>()
-    private val saveBtn: Button = kit.pill("Salva", kit.amber, kit.dark, 16f)
+    private val saveBtn: Button = kit.pill(s(R.string.lb_save), kit.amber, kit.dark, 16f)
     private val closeBtn: Button = kit.pill("✕", kit.panel, kit.text, 16f)
 
     private var quickOpen = false
@@ -121,6 +160,11 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private var rstTouched = false
     private var rstTarget = 0
     private var shownKind = RstKind.PHONE
+    // nome dell'operatore mostrato sotto il nominativo (solo visualizzazione)
+    private var nameKey = ""
+    private var nameText = ""
+    private var nameUser = false
+    private val nameDebounce = Runnable { syncName() }
     private val sized = ArrayList<Triple<View, Int, Int>>()
 
     init { buildPanel() }
@@ -137,11 +181,11 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
 
     private fun buildPanel() {
         val gap = px(6)
-        styleEdit(callEdit, "Nominativo", 18f).apply {
+        styleEdit(callEdit, s(R.string.lb_hint_call), 18f).apply {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
-        styleEdit(refEdit, "Referenza stazione (opz.)", 13f).apply {
+        styleEdit(refEdit, s(R.string.lb_hint_ref), 13f).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
         // il nominativo suggerito resta grigio finché non lo si tocca: il primo tocco lo seleziona, così si può riscrivere o correggere
@@ -155,12 +199,18 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                if (!settingText && suggestion) { suggestion = false; callEdit.setTextColor(kit.text) }
+                if (settingText) return
+                if (suggestion) { suggestion = false; callEdit.setTextColor(kit.text) }
+                // il nome si cerca quando ci si ferma di scrivere, non a ogni tasto
+                callEdit.removeCallbacks(nameDebounce); callEdit.postDelayed(nameDebounce, 700)
             }
         })
 
         saveBtn.setOnClickListener { saveQuick() }
         closeBtn.setOnClickListener { closeQuick() }
+        nameView.textSize = 11f; nameView.maxLines = 1; nameView.isClickable = true
+        nameView.setPadding(px(10), 0, px(10), 0); nameView.gravity = Gravity.CENTER_VERTICAL
+        nameView.setOnClickListener { askName() }
         infoView.textSize = 12f; infoView.setTextColor(kit.dim); infoView.gravity = Gravity.CENTER_VERTICAL or Gravity.END
         infoView.setPadding(px(6), 0, px(2), 0); infoView.isClickable = true
         infoView.setOnClickListener { chooseMode() }
@@ -194,15 +244,16 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         }
         val row3 = LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(sentBox.sz(38, 34), kit.lp(kit.h(70), kit.h(38), r = gap))
-            addView(rcvdBox.sz(38, 34), kit.lp(kit.h(70), kit.h(38), r = gap))
+            addView(sentBox.sz(38, 34), kit.lp(kit.h(76), kit.h(38), r = gap))
+            addView(rcvdBox.sz(38, 34), kit.lp(kit.h(76), kit.h(38), r = gap))
             for ((i, c) in chips.withIndex()) addView(c.sz(38, 34), kit.lp(0, kit.h(38), 1f, r = if (i == chips.size - 1) 0 else gap))
         }
         panel.addView(row1, kit.lp(kit.MATCH, kit.WRAP))
-        panel.addView(row2, kit.lp(kit.MATCH, kit.WRAP, t = gap))
+        panel.addView(nameView.sz(18, 16), kit.lp(kit.MATCH, kit.h(18)))        // il nome sta subito sotto il nominativo
+        panel.addView(row2, kit.lp(kit.MATCH, kit.WRAP, t = px(2)))
         panel.addView(row3, kit.lp(kit.MATCH, kit.WRAP, t = gap))
         quickButton.sz(34, 30)
-        applyKind(); updateBoxes()
+        applyKind(); updateBoxes(); renderName()
     }
 
     /** Adatta le altezze all'orientamento (telefono in orizzontale = più compatto). Chiamato a ogni disposizione della schermata. */
@@ -226,8 +277,8 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             b.background = kit.shape(if (selected) kit.amber else kit.panel, 10)
             b.setTextColor(if (selected) kit.dark else kit.text)
         }
-        paint(sentBox, "INV", rstSent, rstTarget == 0)
-        paint(rcvdBox, "RIC", rstRcvd, rstTarget == 1)
+        paint(sentBox, s(R.string.lb_rst_sent), rstSent, rstTarget == 0)
+        paint(rcvdBox, s(R.string.lb_rst_rcvd), rstRcvd, rstTarget == 1)
     }
 
     private fun tapBox(which: Int) {
@@ -241,15 +292,18 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         updateBoxes()
     }
 
+    private fun smallInput(initial: String, caps: Boolean): EditText = EditText(a).apply {
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or (if (caps) InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS else 0)
+        setSingleLine(); textSize = 24f; typeface = Typeface.MONOSPACE
+        setTextColor(kit.amber); gravity = Gravity.CENTER; background = kit.rounded(kit.rowBg, 14)
+        setText(initial); selectAll()
+    }
+
     private fun askRst(which: Int) {
-        val input = EditText(a).apply {
-            inputType = InputType.TYPE_CLASS_TEXT; setSingleLine(); textSize = 24f; typeface = Typeface.MONOSPACE
-            setTextColor(kit.amber); gravity = Gravity.CENTER; background = kit.rounded(kit.rowBg, 14)
-            setText(if (which == 0) rstSent else rstRcvd); selectAll()
-        }
-        val card = kit.Card(if (which == 0) "RST inviato" else "RST ricevuto", "Es. 59, 599, 57, -10")
+        val input = smallInput(if (which == 0) rstSent else rstRcvd, true)
+        val card = kit.Card(s(if (which == 0) R.string.lb_rst_sent_title else R.string.lb_rst_rcvd_title), s(R.string.lb_rst_examples))
         card.add(input, kit.lp(kit.MATCH, kit.h(60)))
-        card.button("Annulla").button("OK", kit.amber, kit.dark) {
+        card.button(s(R.string.btn_cancel)).button(s(R.string.btn_ok), kit.amber, kit.dark) {
             val v = Logbook.cleanRst(input.text.toString(), shownKind.default)
             rstTouched = true
             if (which == 0) rstSent = v else rstRcvd = v
@@ -260,9 +314,47 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
 
     private fun chooseMode() {
         val cur = currentMode().label
-        kit.chooser("Modo del QSO", LogModes.LABELS, LogModes.LABELS.indexOf(cur)) {
+        kit.chooser(s(R.string.lb_mode_title), LogModes.LABELS, LogModes.LABELS.indexOf(cur)) {
             modeOverride = LogModes.of(LogModes.LABELS[it]); tick()
         }
+    }
+
+    // ---- nome dell'operatore (solo visualizzazione)
+    private fun renderName() {
+        if (nameText.isEmpty()) {
+            nameView.text = s(R.string.lb_name_add); nameView.setTextColor(Color.argb(150, 150, 170, 195))
+        } else {
+            nameView.text = nameText; nameView.setTextColor(Color.rgb(176, 196, 220))
+        }
+    }
+
+    private fun callOf(edit: EditText) = Logbook.cleanCall(edit.text.toString())
+
+    /** Allinea il nome mostrato al nominativo scritto: dalla rubrica se già noto, altrimenti (se permesso) con una ricerca discreta. */
+    private fun syncName() {
+        val call = callOf(callEdit)
+        val key = if (Logbook.isValidCall(call)) Spots.baseCall(call) else ""
+        if (key == nameKey) return
+        nameKey = key; nameUser = false
+        nameText = if (key.isEmpty()) "" else names.get(call) ?: ""
+        renderName()
+        if (key.isNotEmpty() && nameText.isEmpty() && lb.nameLookup) {
+            lookup.fetch(key) { found ->
+                names.put(call, found, now()); persistNames()
+                if (key == nameKey && !nameUser) { nameText = found; renderName() }
+            }
+        }
+    }
+
+    private fun askName() {
+        val call = callOf(callEdit)
+        val input = smallInput(nameText, false).apply { textSize = 20f; typeface = Typeface.DEFAULT; hint = s(R.string.lb_name_hint); setHintTextColor(kit.dim) }
+        val card = kit.Card(s(R.string.lb_name_title) + if (call.isNotEmpty()) " · $call" else "", s(R.string.lb_name_sub))
+        card.add(input, kit.lp(kit.MATCH, kit.h(56)))
+        card.button(s(R.string.btn_cancel)).button(s(R.string.btn_ok), kit.amber, kit.dark) {
+            nameText = NameBook.clean(input.text.toString()); nameUser = true; renderName()
+        }.show()
+        input.requestFocus()
     }
 
     /** Aggiorna frequenza e modo mostrati (la radio può essere ritoccata mentre il pannello è aperto). Chiamato ~10 volte al secondo. */
@@ -275,7 +367,8 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             shownKind = kind; applyKind()
             if (!rstTouched) { rstSent = kind.default; rstRcvd = kind.default; updateBoxes() }
         }
-        val t = if (hz <= 0) "Radio non collegata" else "${Logbook.mhzText(hz)} MHz · ${m.label} · ${Bands.of(hz).ifEmpty { "—" }} ▾"
+        val t = if (hz <= 0) s(R.string.lb_info_nolink)
+        else s(R.string.lb_info_fmt, Logbook.mhzText(hz), m.label, Bands.of(hz).ifEmpty { "—" })
         if (infoView.text.toString() != t) infoView.text = t
         infoView.setTextColor(if (hz <= 0) kit.amber else kit.dim)
     }
@@ -296,6 +389,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         shownKind = LogModes.rstKind(currentMode())
         rstSent = shownKind.default; rstRcvd = shownKind.default
         applyKind(); updateBoxes()
+        nameKey = ""; nameText = ""; nameUser = false; renderName(); syncName()
         quickOpen = true
         panel.visibility = View.VISIBLE
         tick()
@@ -315,6 +409,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
 
     private fun closeQuick() {
         quickOpen = false; quickSpot = null
+        callEdit.removeCallbacks(nameDebounce)
         hideKeyboard()
         callEdit.clearFocus(); refEdit.clearFocus()
         panel.visibility = View.GONE
@@ -333,24 +428,31 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     /** Attività e referenza della stazione chiamata: se non si è toccata la referenza dello spot vale l'attività dello spot. */
     private fun programFor(refText: String): Pair<String, String> {
         val t = refText.trim().uppercase().replace(" ", "")
-        val s = quickSpot
-        if (s != null && t.isNotEmpty() && t == s.ref.uppercase()) {
-            val p = SpotTag.primary(s.tags)
+        val sp = quickSpot
+        if (sp != null && t.isNotEmpty() && t == sp.ref.uppercase()) {
+            val p = SpotTag.primary(sp.tags)
             if (p != 0) return SpotTag.label(p) to t
         }
         return Logbook.parseRef(t)
     }
 
+    /** Ricorda nella rubrica il nome mostrato (o lo dimentica se l'utente l'ha svuotato). Mai nel QSO né nell'ADIF. */
+    private fun rememberName(call: String, name: String, userEdited: Boolean) {
+        val changed = if (userEdited || name.isNotEmpty()) names.put(call, name, now()) else false
+        if (changed || name.isNotEmpty()) persistNames()
+    }
+
     private fun saveQuick() {
         val call = Logbook.cleanCall(callEdit.text.toString())
-        if (!Logbook.isValidCall(call)) { host.toast("Scrivi un nominativo valido"); focusCallField(); return }
+        if (!Logbook.isValidCall(call)) { host.toast(s(R.string.lb_err_call)); focusCallField(); return }
         val hz = host.dialHz()
-        if (hz <= 0) { host.toast("Radio non collegata: frequenza non disponibile. Usa «＋ QSO» nel Logbook."); return }
+        if (hz <= 0) { host.toast(s(R.string.lb_err_nofreq)); return }
         val (prog, ref) = programFor(refEdit.text.toString())
         val mode = currentMode()
         lb.save(now(), QsoDraft(call, hz, mode, rstSent, rstRcvd, prog, ref))
         persist()
-        host.toast("Salvato · $call · ${Bands.of(hz).ifEmpty { Logbook.mhzText(hz) }} ${mode.label}")
+        if (nameKey.isNotEmpty() && nameKey == Spots.baseCall(call)) rememberName(call, nameText, nameUser)
+        host.toast(s(R.string.lb_saved, call, Bands.of(hz).ifEmpty { Logbook.mhzText(hz) }, mode.label))
         host.log("Logbook: salvato $call ${Logbook.mhzText(hz)} MHz ${mode.label}")
         closeQuick()
         changed()
@@ -377,7 +479,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             addView(kit.label(sub, 12f, if (on) Color.rgb(205, 230, 215) else kit.dim))
         }, kit.lp(0, kit.WRAP, 1f))
         addView(TextView(a).apply {
-            text = if (on) "ON" else "OFF"; textSize = 18f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            text = s(if (on) R.string.on_label else R.string.off_label); textSize = 18f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             setTextColor(if (on) kit.dark else kit.dim)
             background = kit.rounded(if (on) kit.okColor else kit.panel, 24, if (on) 0 else kit.panelHi)
         }, kit.lp(kit.h(80), kit.h(44)))
@@ -405,18 +507,18 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     }
 
     fun showScreen() {
-        val card = kit.Card("Logbook", "Operazioni di campo e file ADIF", tall = true)
+        val card = kit.Card(s(R.string.lb_title), s(R.string.lb_sub), tall = true)
         fun fill() {
             card.body.removeAllViews()
-            card.add(switchRow("TX trigger", "Apre il log rapido quando trasmetti su uno spot", lb.txTrigger) {
+            card.add(switchRow(s(R.string.lb_trigger_t), s(R.string.lb_trigger_s), lb.txTrigger) {
                 lb.txTrigger = !lb.txTrigger; persist(); fill()
             }, kit.lp(kit.MATCH, kit.h(72), t = px(4)))
             if (lb.txTrigger && !host.dxOn()) {
-                card.add(kit.label("Il DX-Cluster è OFF: il trigger scatta solo con il DX-Cluster attivo.", 12f, kit.amber), kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
+                card.add(kit.label(s(R.string.lb_trigger_warn), 12f, kit.amber), kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
             }
 
-            section(card, "Come stai operando", "Vale dai prossimi QSO: quelli già salvati non cambiano.")
-            val (seg, select) = kit.segmented(listOf("Mia attivazione", "Hunter")) { i ->
+            section(card, s(R.string.lb_how_t), s(R.string.lb_how_h))
+            val (seg, select) = kit.segmented(listOf(s(R.string.lb_role_act), s(R.string.lb_role_hunt))) { i ->
                 lb.activation = i == 0; persist(); fill()
             }
             select(if (lb.activation) 0 else 1)
@@ -425,48 +527,60 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
                 val warn = kit.label("", 12f, kit.amber)
                 fun check() {
                     warn.text = when {
-                        !Logbook.looksLikePota(lb.myPota) -> "La referenza POTA ha un formato insolito (es. I-0123)."
-                        !Logbook.looksLikeSota(lb.mySota) -> "La referenza SOTA ha un formato insolito (es. I/LO-123)."
+                        !Logbook.looksLikePota(lb.myPota) -> s(R.string.lb_warn_pota)
+                        !Logbook.looksLikeSota(lb.mySota) -> s(R.string.lb_warn_sota)
                         else -> ""
                     }
                 }
-                card.add(labeled("Mia referenza POTA (anche più, separate da virgola)", field("es. I-0123", lb.myPota, true) {
+                card.add(labeled(s(R.string.lb_pota_l), field(s(R.string.lb_pota_h), lb.myPota, true) {
                     lb.myPota = Logbook.cleanRefList(it); dirty = true; check()
                 }), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-                card.add(labeled("Mia referenza SOTA", field("es. I/LO-123", lb.mySota, true) {
+                card.add(labeled(s(R.string.lb_sota_l), field(s(R.string.lb_sota_h), lb.mySota, true) {
                     lb.mySota = Logbook.cleanRefList(it).replace(",", ""); dirty = true; check()
                 }), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-                card.add(kit.label("Se non fai POTA né SOTA lascia vuoto: i QSO saranno «Mia attivazione» senza referenza.", 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+                card.add(kit.label(s(R.string.lb_act_note), 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
                 card.add(warn, kit.lp(kit.MATCH, kit.WRAP))
                 check()
             } else {
-                card.add(kit.label("Da ora i QSO si salvano come Hunter, senza le tue referenze.", 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
+                card.add(kit.label(s(R.string.lb_hunter_note), 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
             }
-            card.add(labeled("Mio nominativo (nel file ADIF, serve a QRZ)", field("es. IZ1ABC", lb.myCall, true) {
+            card.add(labeled(s(R.string.lb_mycall_l), field(s(R.string.lb_mycall_h), lb.myCall, true) {
                 lb.myCall = Logbook.cleanCall(it); dirty = true
             }), kit.lp(kit.MATCH, kit.WRAP, t = px(12)))
 
-            section(card, "Operazioni", "Ogni giorno UTC ha una sola operazione, creata dal primo QSO. Ne crei un'altra solo se serve.")
-            card.add(kit.pill("＋ Aggiungi QSO a mano", kit.panel, kit.cyan, 15f).apply {
+            section(card, s(R.string.lb_names_t), s(R.string.lb_names_h))
+            val (nseg, nselect) = kit.segmented(listOf(s(R.string.off_label), s(R.string.on_label))) { i ->
+                lb.nameLookup = i == 1; persist(); fill()
+            }
+            card.add(kit.label(s(R.string.lb_names_online), 13f, kit.text), kit.lp(kit.MATCH, kit.WRAP))
+            card.add(nseg, kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+            nselect(if (lb.nameLookup) 1 else 0)
+            if (lb.nameLookup) card.add(kit.label(s(R.string.lb_names_note), 11f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+            card.add(kit.pill(s(R.string.lb_names_clear, names.size), kit.rowBg, kit.text, 14f).apply {
+                setOnClickListener { names.clear(); persistNames(); host.toast(s(R.string.lb_names_cleared)); fill() }
+            }, kit.lp(kit.MATCH, kit.h(44), t = px(8)))
+
+            section(card, s(R.string.lb_ops_t), s(R.string.lb_ops_h))
+            card.add(kit.pill(s(R.string.lb_add_qso), kit.panel, kit.cyan, 15f).apply {
                 setOnClickListener { showEditor(null) }
             }, kit.lp(kit.MATCH, kit.h(48)))
             val cur = lb.current(now())
             if (cur == null) {
-                card.add(opRow("Operazione ${Logbook.dayOf(now())}", "Nessun QSO oggi: si crea al primo salvataggio", true, kit.panel, null),
+                card.add(opRow(s(R.string.lb_op_name, Logbook.dayOf(now())), s(R.string.lb_op_none), true, kit.panel, null),
                     kit.lp(kit.MATCH, kit.h(58), t = px(8)))
             }
             for (op in lb.operations.sortedWith(compareByDescending<Operation> { it.day }.thenByDescending { it.id })) {
                 val isCur = cur != null && cur.id == op.id
-                card.add(opRow(op.name, "${op.qsos.size} QSO · ${op.greenCount} in attivazione · ${op.day} UTC", isCur,
+                card.add(opRow(opTitle(op), s(R.string.lb_op_sub, op.qsos.size, op.greenCount, op.day), isCur,
                     if (isCur) kit.panelHi else kit.panel) { showOperation(op.id) }, kit.lp(kit.MATCH, kit.h(58), t = px(8)))
             }
-            card.add(kit.pill("Nuova operazione (oggi)", kit.rowBg, kit.text, 14f).apply {
+            card.add(kit.pill(s(R.string.lb_new_op), kit.rowBg, kit.text, 14f).apply {
                 setOnClickListener { confirmNewOperation() }
             }, kit.lp(kit.MATCH, kit.h(44), t = px(10)))
         }
         mainFill = { fill() }
         fill()
-        card.button("Chiudi", kit.amber, kit.dark).onDismiss { mainFill = null; flush() }.show()
+        card.button(s(R.string.btn_close), kit.amber, kit.dark).onDismiss { mainFill = null; flush() }.show()
     }
 
     private fun opRow(name: String, sub: String, current: Boolean, fill: Int, onClick: (() -> Unit)?): View = LinearLayout(a).apply {
@@ -479,9 +593,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     }
 
     private fun confirmNewOperation() {
-        kit.Card("Nuova operazione", null, titleColor = kit.amber)
-            .add(kit.label("Creo una seconda operazione per oggi: da adesso i QSO finiscono lì, fino a domani (UTC) o finché non scegli un'altra operazione.", 15f, kit.text))
-            .button("Annulla").button("Crea", kit.amber, kit.dark) {
+        kit.Card(s(R.string.lb_newop_t), null, titleColor = kit.amber)
+            .add(kit.label(s(R.string.lb_newop_m), 15f, kit.text))
+            .button(s(R.string.btn_cancel)).button(s(R.string.lb_create), kit.amber, kit.dark) {
                 val op = lb.newOperation(now()); persist(); host.log("Logbook: creata ${op.name}"); changed()
             }.show()
     }
@@ -489,56 +603,58 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     // ------------------------------------------------------------------ una operazione
     private fun showOperation(opId: Long) {
         val first = lb.operation(opId) ?: return
-        val card = kit.Card(first.name, null, tall = true)
+        val card = kit.Card(opTitle(first), null, tall = true)
         fun fill() {
             val op = lb.operation(opId)
             if (op == null) { card.dismiss(); return }
             card.body.removeAllViews()
             val isCur = lb.current(now())?.id == op.id
-            card.add(kit.label("${op.qsos.size} QSO · ${op.greenCount} in attivazione · giorno UTC ${op.day}" +
-                (if (isCur) " · operazione corrente" else ""), 13f, kit.dim))
+            card.add(kit.label(s(R.string.lb_op_head, op.qsos.size, op.greenCount, op.day) +
+                (if (isCur) " " + s(R.string.lb_op_current) else ""), 13f, kit.dim))
             val actions = LinearLayout(a).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(kit.pill("Salva .adi", kit.panel, kit.text, 14f).apply { setOnClickListener { saveAdifToDevice(op) } }, kit.lp(0, kit.h(46), 1f, r = px(6)))
-                if (!isCur) addView(kit.pill("Rendi corrente", kit.panel, kit.text, 14f).apply {
+                addView(kit.pill(s(R.string.lb_save_adi), kit.panel, kit.text, 14f).apply { setOnClickListener { saveAdifToDevice(op) } }, kit.lp(0, kit.h(46), 1f, r = px(6)))
+                if (!isCur) addView(kit.pill(s(R.string.lb_make_current), kit.panel, kit.text, 14f).apply {
                     setOnClickListener { lb.select(op.id, now()); persist(); changed() }
                 }, kit.lp(0, kit.h(46), 1f, r = px(6)))
-                addView(kit.pill("Elimina", kit.red, Color.WHITE, 14f).apply { setOnClickListener { confirmDeleteOperation(op, card) } }, kit.lp(0, kit.h(46), 1f))
+                addView(kit.pill(s(R.string.lb_delete), kit.red, Color.WHITE, 14f).apply { setOnClickListener { confirmDeleteOperation(op, card) } }, kit.lp(0, kit.h(46), 1f))
             }
             card.add(actions, kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
             if (op.qsos.isEmpty()) {
-                card.add(kit.label("Nessun QSO in questa operazione.", 14f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(16)))
+                card.add(kit.label(s(R.string.lb_op_empty), 14f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(16)))
             } else {
-                card.add(kit.label("Verde = Mia attivazione · chiaro = Hunter · tocca un QSO per modificarlo o eliminarlo", 11f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
+                card.add(kit.label(s(R.string.lb_op_legend), 11f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
             }
             for (q in op.qsos.asReversed()) card.add(qsoRow(op, q), kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
         }
         opFill = { fill() }
         fill()
-        card.button("Chiudi").button("Condividi .adi", kit.amber, kit.dark, dismiss = false) {
+        card.button(s(R.string.btn_close)).button(s(R.string.lb_share), kit.amber, kit.dark, dismiss = false) {
             lb.operation(opId)?.let { shareAdif(it) }
         }.onDismiss { opFill = null }.show()
     }
 
     private fun qsoRow(op: Operation, q: Qso): View {
         val act = q.role == QsoRole.ACTIVATION
-        val ref = if (q.theirRef.isNotEmpty()) " · ${q.theirProgram.ifEmpty { "Ref" }} ${q.theirRef}" else ""
-        val band = q.band.ifEmpty { "" }
+        val ref = if (q.theirRef.isNotEmpty()) " · " + s(R.string.lb_row_ref, q.theirProgram.ifEmpty { s(R.string.lb_ref_word) }, q.theirRef) else ""
+        val name = names.get(q.call)
         return LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
             background = kit.shape(if (act) Color.rgb(20, 80, 52) else Color.rgb(46, 60, 84), 12); isClickable = true
             setPadding(px(12), px(6), px(12), px(6))
             addView(kit.label("${Logbook.timeText(q.epochSec)}  ${q.call}", 16f, if (act) Color.rgb(196, 248, 214) else Color.WHITE, true))
-            addView(kit.label("${Logbook.mhzText(q.freqHz)} MHz ${band} · ${q.mode.label} · ${q.rstSent}/${q.rstRcvd}$ref · ${q.role.label}",
+            // il nome (se noto) sta subito sotto il nominativo, piccolo e in secondo piano
+            if (name != null) addView(kit.label(name, 10f, if (act) Color.rgb(150, 196, 170) else Color.rgb(160, 176, 200)))
+            addView(kit.label(s(R.string.lb_row_detail, Logbook.mhzText(q.freqHz), q.band, q.mode.label, q.rstSent, q.rstRcvd, ref),
                 12f, if (act) Color.rgb(170, 214, 188) else Color.rgb(200, 212, 230)))
             setOnClickListener { showEditor(q, op.id) }
         }
     }
 
     private fun confirmDeleteOperation(op: Operation, opCard: UiKit.Card) {
-        kit.Card("Elimina operazione", null, titleColor = kit.errColor)
-            .add(kit.label("Elimino «${op.name}» e i suoi ${op.qsos.size} QSO. Non si può annullare: esporta prima il file .adi se ti serve.", 15f, kit.text))
-            .button("Annulla").button("Elimina", kit.red, Color.WHITE) {
+        kit.Card(s(R.string.lb_delop_t), null, titleColor = kit.errColor)
+            .add(kit.label(s(R.string.lb_delop_m, opTitle(op), op.qsos.size), 15f, kit.text))
+            .button(s(R.string.btn_cancel)).button(s(R.string.lb_delete), kit.red, Color.WHITE) {
                 lb.deleteOperation(op.id); persist(); host.log("Logbook: eliminata ${op.name}")
                 opCard.dismiss(); changed()
             }.show()
@@ -553,17 +669,18 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         val t0 = existing?.epochSec ?: now
         var mode = mode0
         val kind0 = LogModes.rstKind(mode0)
-        val callF = field("es. IK1ABC", existing?.call ?: "", true)
-        val freqF = field("es. 7.074", if (hz0 > 0) String.format(Locale.US, "%.6f", hz0 / 1e6) else "", false)
+        val callF = field(s(R.string.lb_ed_call_h), existing?.call ?: "", true)
+        val nameF = field(s(R.string.lb_name_hint), existing?.let { names.get(it.call) } ?: "", false)
+        val freqF = field(s(R.string.lb_ed_freq_h), if (hz0 > 0) String.format(Locale.US, "%.6f", hz0 / 1e6) else "", false)
         freqF.inputType = InputType.TYPE_CLASS_PHONE
         val rsF = field("RST", existing?.rstSent ?: kind0.default, true)
         val rrF = field("RST", existing?.rstRcvd ?: kind0.default, true)
-        val refF = field("es. I-1234 (opzionale)", existing?.theirRef ?: "", true)
-        val dateF = field("AAAA-MM-GG", Logbook.dateText(t0), false)
-        val timeF = field("HH:MM", Logbook.timeText(t0), false)
+        val refF = field(s(R.string.lb_ed_ref_h), existing?.theirRef ?: "", true)
+        val dateF = field(s(R.string.lb_ed_date_h), Logbook.dateText(t0), false)
+        val timeF = field(s(R.string.lb_ed_time_h), Logbook.timeText(t0), false)
         val modeBtn = kit.pill("${mode.label} ▾", kit.rowBg, kit.text, 15f)
         modeBtn.setOnClickListener {
-            kit.chooser("Modo del QSO", LogModes.LABELS, LogModes.LABELS.indexOf(mode.label)) { i ->
+            kit.chooser(s(R.string.lb_mode_title), LogModes.LABELS, LogModes.LABELS.indexOf(mode.label)) { i ->
                 val old = LogModes.rstKind(mode); mode = LogModes.of(LogModes.LABELS[i]); modeBtn.text = "${mode.label} ▾"
                 val nk = LogModes.rstKind(mode)
                 // se i rapporti erano ancora quelli predefiniti del modo precedente, seguono il nuovo modo
@@ -571,29 +688,58 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
                 if (rrF.text.toString() == old.default) rrF.setText(nk.default)
             }
         }
+        // nome operatore: dalla rubrica o con la ricerca discreta quando ci si ferma di scrivere il nominativo; sempre modificabile
+        var nameTyped = existing != null && nameF.text.isNotEmpty()
+        var settingName = false
+        nameF.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { if (!settingName) nameTyped = true }
+        })
+        var lastKey = ""
+        val nameCheck = Runnable {
+            val call = Logbook.cleanCall(callF.text.toString())
+            val key = if (Logbook.isValidCall(call)) Spots.baseCall(call) else ""
+            if (key != lastKey && !nameTyped) {
+                lastKey = key
+                val known = if (key.isEmpty()) null else names.get(call)
+                settingName = true; nameF.setText(known ?: ""); settingName = false
+                if (key.isNotEmpty() && known == null && lb.nameLookup) lookup.fetch(key) { found ->
+                    names.put(call, found, now()); persistNames()
+                    if (!nameTyped && nameF.text.isEmpty() && key == lastKey) { settingName = true; nameF.setText(found); settingName = false }
+                }
+            }
+        }
+        callF.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { callF.removeCallbacks(nameCheck); callF.postDelayed(nameCheck, 700) }
+        })
+
         fun pair(l1: String, v1: View, l2: String, v2: View) = LinearLayout(a).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(labeled(l1, v1), kit.lp(0, kit.WRAP, 1f, r = px(8))); addView(labeled(l2, v2), kit.lp(0, kit.WRAP, 1f))
         }
-        val card = kit.Card(if (existing == null) "Nuovo QSO" else "Modifica QSO", "Data e ora in UTC")
-        card.add(labeled("Nominativo", callF), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
-        card.add(pair("Frequenza (MHz)", freqF, "Modo", modeBtn), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-        card.add(pair("RST inviato", rsF, "RST ricevuto", rrF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-        card.add(labeled("Referenza della stazione (POTA, SOTA, WWFF, IOTA)", refF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-        card.add(pair("Data UTC", dateF, "Ora UTC", timeF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
-        if (existing != null) card.add(kit.label("Registrato come: ${existing.role.label}", 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        val card = kit.Card(s(if (existing == null) R.string.lb_ed_new else R.string.lb_ed_edit), s(R.string.lb_ed_sub))
+        card.add(labeled(s(R.string.lb_ed_call), callF), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+        card.add(labeled(s(R.string.lb_ed_name), nameF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        card.add(pair(s(R.string.lb_ed_freq), freqF, s(R.string.lb_ed_mode), modeBtn), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        card.add(pair(s(R.string.lb_ed_rs), rsF, s(R.string.lb_ed_rr), rrF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        card.add(labeled(s(R.string.lb_ed_ref), refF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        card.add(pair(s(R.string.lb_ed_date), dateF, s(R.string.lb_ed_time), timeF), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        if (existing != null) card.add(kit.label(s(R.string.lb_ed_role, roleLabel(existing.role)), 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
 
-        card.button("Annulla")
-        if (existing != null) card.button("Elimina", kit.red, Color.WHITE, dismiss = false) {
+        card.button(s(R.string.btn_cancel))
+        if (existing != null) card.button(s(R.string.lb_delete), kit.red, Color.WHITE, dismiss = false) {
             lb.deleteQso(opId, existing.id); persist(); card.dismiss(); changed()
         }
-        card.button("Salva", kit.amber, kit.dark, dismiss = false) {
+        card.button(s(R.string.lb_save), kit.amber, kit.dark, dismiss = false) {
             val call = Logbook.cleanCall(callF.text.toString())
-            if (!Logbook.isValidCall(call)) { host.toast("Nominativo non valido"); return@button }
+            if (!Logbook.isValidCall(call)) { host.toast(s(R.string.lb_err_call)); return@button }
             val fText = freqF.text.toString().trim()
-            val hz = if (fText.isEmpty()) 0 else try { Protocol.parseFrequency(fText) } catch (e: IllegalArgumentException) { host.toast(e.message ?: "Frequenza non valida"); return@button }
+            val hz = if (fText.isEmpty()) 0 else try { Protocol.parseFrequency(fText) } catch (e: IllegalArgumentException) { host.toast(s(R.string.err_freq)); return@button }
             val epoch = Logbook.parseDateTime(dateF.text.toString(), timeF.text.toString())
-            if (epoch == null) { host.toast("Data o ora non valide (es. 2026-12-17 e 14:05)"); return@button }
+            if (epoch == null) { host.toast(s(R.string.lb_err_dt)); return@button }
             val refText = refF.text.toString()
             val (prog, ref) = if (existing != null && refText.trim().uppercase() == existing.theirRef) existing.theirProgram to existing.theirRef else Logbook.parseRef(refText)
             val kind = LogModes.rstKind(mode)
@@ -605,7 +751,10 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
                     rstSent = Logbook.cleanRst(rsF.text.toString(), kind.default), rstRcvd = Logbook.cleanRst(rrF.text.toString(), kind.default),
                     theirProgram = prog, theirRef = ref))
             }
-            persist(); card.dismiss(); changed()
+            persist()
+            // il nome resta solo nella rubrica dell'app (mai nel QSO né nell'ADIF)
+            rememberName(call, NameBook.clean(nameF.text.toString()), nameTyped)
+            card.dismiss(); changed()
         }
         card.show()
     }
@@ -613,15 +762,14 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     // ================================================================== ESPORTAZIONE ADIF
     private var pendingSave: ByteArray? = null
 
-    private fun adifBytes(op: Operation): ByteArray = Adif.toAdif(op, lb.myCall, now()).toByteArray(Charsets.UTF_8)
+    private fun adifBytes(op: Operation): ByteArray = Adif.toAdif(op, lb.myCall, now(), opTitle(op)).toByteArray(Charsets.UTF_8)
 
     private fun shareAdif(op: Operation) {
-        if (op.qsos.isEmpty()) { host.toast("Nessun QSO da esportare"); return }
+        if (op.qsos.isEmpty()) { host.toast(s(R.string.lb_noqso)); return }
         if (lb.myCall.isEmpty()) {
-            kit.Card("Manca il tuo nominativo", null, titleColor = kit.amber)
-                .add(kit.label("Nel file ADIF non c'è il tuo nominativo (campo STATION_CALLSIGN). QRZ e altri programmi lo usano per associare i QSO al tuo logbook. " +
-                    "Puoi scriverlo nella schermata Logbook, in «Mio nominativo».", 15f, kit.text))
-                .button("Indietro").button("Condividi comunque", kit.amber, kit.dark) { doShare(op) }.show()
+            kit.Card(s(R.string.lb_nocall_t), null, titleColor = kit.amber)
+                .add(kit.label(s(R.string.lb_nocall_m), 15f, kit.text))
+                .button(s(R.string.lb_back)).button(s(R.string.lb_share_anyway), kit.amber, kit.dark) { doShare(op) }.show()
             return
         }
         doShare(op)
@@ -630,31 +778,31 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private fun doShare(op: Operation) {
         try {
             val dir = File(a.filesDir, AdifProvider.DIR); dir.mkdirs()
-            val name = Logbook.fileName(op)
+            val name = Logbook.fileName(op, opTitle(op))
             File(dir, name).writeBytes(adifBytes(op))
             val uri = Uri.parse("content://${AdifProvider.AUTHORITY}/${Uri.encode(name)}")
             val send = Intent(Intent.ACTION_SEND).setType("application/octet-stream")
-                .putExtra(Intent.EXTRA_STREAM, uri).putExtra(Intent.EXTRA_SUBJECT, "${op.name} (ADIF)")
+                .putExtra(Intent.EXTRA_STREAM, uri).putExtra(Intent.EXTRA_SUBJECT, "${opTitle(op)} (ADIF)")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             send.clipData = ClipData.newRawUri(name, uri)
             host.log("Logbook: condivido $name (${op.qsos.size} QSO)")
-            a.startActivity(Intent.createChooser(send, "Condividi il file ADIF"))
+            a.startActivity(Intent.createChooser(send, s(R.string.lb_share_chooser)))
         } catch (e: Exception) {
             host.log("Logbook: condivisione non riuscita: ${e.message}")
-            kit.notice(UiKit.Kind.ERROR, "Condivisione non riuscita", null, e.message ?: e.toString()).button("Chiudi", kit.amber, kit.dark).show()
+            kit.notice(UiKit.Kind.ERROR, s(R.string.lb_share_fail), null, e.message ?: e.toString()).button(s(R.string.btn_close), kit.amber, kit.dark).show()
         }
     }
 
     private fun saveAdifToDevice(op: Operation) {
-        if (op.qsos.isEmpty()) { host.toast("Nessun QSO da esportare"); return }
+        if (op.qsos.isEmpty()) { host.toast(s(R.string.lb_noqso)); return }
         pendingSave = adifBytes(op)
         val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, Logbook.fileName(op))
+            .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, Logbook.fileName(op, opTitle(op)))
         try { a.startActivityForResult(i, REQ_SAVE_ADIF) }
         catch (e: Exception) {
             pendingSave = null
-            kit.notice(UiKit.Kind.ERROR, "Selettore file non disponibile", null, "Impossibile aprire il selettore di file: ${e.message}")
-                .button("Chiudi", kit.amber, kit.dark).show()
+            kit.notice(UiKit.Kind.ERROR, s(R.string.lb_picker_na), null, s(R.string.lb_picker_m, e.message ?: e.toString()))
+                .button(s(R.string.btn_close), kit.amber, kit.dark).show()
         }
     }
 
@@ -665,12 +813,12 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
         if (bytes == null || uri == null) return true
         try {
-            a.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: throw java.io.IOException("scrittura non riuscita")
-            host.toast("File ADIF salvato")
+            a.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: throw java.io.IOException(s(R.string.lb_save_fail))
+            host.toast(s(R.string.lb_saved_adi))
             host.log("Logbook: file ADIF salvato (${bytes.size} byte)")
         } catch (e: Exception) {
             host.log("Logbook: salvataggio ADIF non riuscito: ${e.message}")
-            kit.notice(UiKit.Kind.ERROR, "Salvataggio non riuscito", null, e.message ?: e.toString()).button("Chiudi", kit.amber, kit.dark).show()
+            kit.notice(UiKit.Kind.ERROR, s(R.string.lb_save_fail), null, e.message ?: e.toString()).button(s(R.string.btn_close), kit.amber, kit.dark).show()
         }
         return true
     }

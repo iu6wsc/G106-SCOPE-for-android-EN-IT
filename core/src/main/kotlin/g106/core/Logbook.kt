@@ -144,6 +144,8 @@ class Logbook {
     var myPota = ""
     var mySota = ""
     var myCall = ""
+    /** Cerca online il nome dell'operatore (solo visualizzazione in app): predefinito ON. */
+    var nameLookup = true
 
     // ------------------------------------------------------------------ operazioni
     /**
@@ -231,6 +233,7 @@ class Logbook {
     fun toJson(): String {
         val sb = StringBuilder()
         sb.append("{\"v\":1,\"txTrigger\":").append(txTrigger).append(",\"activation\":").append(activation)
+        sb.append(",\"nameLookup\":").append(nameLookup)
         sb.append(",\"myPota\":").append(jq(myPota)).append(",\"mySota\":").append(jq(mySota)).append(",\"myCall\":").append(jq(myCall))
         sb.append(",\"currentId\":").append(currentId).append(",\"selectedDay\":").append(jq(selectedDay)).append(",\"nextId\":").append(nextId)
         sb.append(",\"operations\":[")
@@ -280,6 +283,7 @@ class Logbook {
             val lb = Logbook()
             lb.txTrigger = root.b("txTrigger"); lb.activation = root.b("activation")
             lb.myPota = root.s("myPota"); lb.mySota = root.s("mySota"); lb.myCall = root.s("myCall")
+            lb.nameLookup = root["nameLookup"] as? Boolean ?: true
             lb.currentId = root.n("currentId"); lb.selectedDay = root.s("selectedDay")
             var maxId = 0L
             for (o in (root["operations"] as? List<*>) ?: emptyList<Any?>()) {
@@ -370,11 +374,17 @@ class Logbook {
         /** «7.074» (MHz con 3 decimali) oppure «—» se la frequenza non è nota. */
         fun mhzText(hz: Int): String = if (hz <= 0) "—" else String.format(Locale.US, "%.3f", hz / 1e6)
 
-        /** Nome file sicuro per l'esportazione (solo lettere, cifre, «-» e «_»). */
-        fun fileName(op: Operation): String {
-            val core = op.name.replace(" ", "_").filter { it.isLetterOrDigit() || it == '-' || it == '_' }.ifEmpty { "operazione" }
+        /** Nome file sicuro per l'esportazione (solo lettere, cifre, «-» e «_»); [title] = nome da mostrare (di norma [Operation.name]). */
+        fun fileName(op: Operation, title: String = op.name): String {
+            val core = title.replace(" ", "_").filter { it.isLetterOrDigit() || it == '-' || it == '_' }.ifEmpty { "operazione" }
             return "G106_$core.adi"
         }
+
+        private val OP_NAME = Regex("^Operazione (\\d{4}-\\d{2}-\\d{2})(?: \\((\\d+)\\))?$")
+
+        /** Giorno e numero d'ordine di un'operazione col nome standard («Operazione 2026-12-17 (2)» → 2026-12-17, 2), altrimenti null. */
+        fun parseOpName(name: String): Pair<String, Int>? =
+            OP_NAME.find(name)?.let { it.groupValues[1] to (it.groupValues[2].toIntOrNull() ?: 1) }
     }
 }
 
@@ -404,9 +414,10 @@ object Adif {
     private val DATE = DateTimeFormatter.ofPattern("yyyyMMdd").withZone(ZoneOffset.UTC)
     private val TIME = DateTimeFormatter.ofPattern("HHmmss").withZone(ZoneOffset.UTC)
 
-    fun toAdif(op: Operation, myCall: String, nowSec: Long): String {
+    /** [title]: nome dell'operazione scritto nella riga di intestazione (di norma quello mostrato all'utente nella sua lingua). */
+    fun toAdif(op: Operation, myCall: String, nowSec: Long, title: String = op.name): String {
         val out = StringBuilder()
-        out.append("G106 Scope logbook - ").append(ascii(op.name)).append('\n')
+        out.append("G106 Scope logbook - ").append(ascii(title)).append('\n')
         out.append(field("ADIF_VER", "3.1.4")).append(field("PROGRAMID", PROGRAM)).append(field("PROGRAMVERSION", VERSION))
         out.append(field("CREATED_TIMESTAMP", DATE.format(Instant.ofEpochSecond(nowSec)) + " " + TIME.format(Instant.ofEpochSecond(nowSec))))
         out.append("<EOH>\n\n")

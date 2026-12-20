@@ -257,6 +257,7 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     private var marksWidth = 0f
 
     private var lockedSpot: Spot? = null
+    private var lastLockAt = -10.0
     private var flashSpot: Spot? = null
     private var flashAt = 0.0
 
@@ -404,8 +405,30 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         return Spots.nearest(spots, model.shownFrequency, tol)
     }
 
-    /** Spot a cui agganciarsi con il dito a [raw] Hz (con isteresi: vedi [Spots.pick]). */
-    private fun pickSpot(raw: Int, area: RectF): Spot? = Spots.pick(spots, raw, radiusHz(area), lockedSpot)
+    /**
+     * Raggio largo del fallback in Hz. Solo con sensibilità "Preciso" ([PRECISE_MAX_DP], cioè il primo valore di
+     * MainActivity.DX_RADIUS_DP): intorno doppio, per non lasciare la selezione vuota con la finestra troppo stretta.
+     * Con "Normale" e "Largo" coincide col raggio normale (nessun fallback).
+     */
+    private fun looseRadiusHz(area: RectF): Int =
+        if (spotRadiusDp <= PRECISE_MAX_DP) radiusHz(area) * 2 else radiusHz(area)
+
+    /**
+     * Frequenza del dito per l'aggancio agli spot: SEMPRE con la scala attuale (centro dell'ultimo frame, la stessa con cui
+     * sono disegnate le tacche degli spot), anche se il tocco è su una riga vecchia del waterfall. Così l'aggancio segue
+     * ciò che l'utente vede sotto il dito, anche dopo un cambio di sintonia.
+     */
+    private fun spotFrequency(area: RectF, x0: Float): Int? {
+        val frame = model.lastFrame ?: return null
+        val x = x0.coerceIn(area.left, area.right - 1f)
+        return Spectrum.frequencyAtSpectrum(frame.center, (x - area.left).toDouble(), area.width().toDouble())
+    }
+
+    /** Spot a cui agganciarsi con il dito in [x0] (con isteresi e fallback: vedi [Spots.pick]). */
+    private fun pickSpot(x0: Float, area: RectF): Spot? {
+        val f = spotFrequency(area, x0) ?: return null
+        return Spots.pick(spots, f, radiusHz(area), lockedSpot, looseRadiusHz(area))
+    }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
@@ -419,7 +442,7 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
             MotionEvent.ACTION_UP -> {
                 val area = dragArea
                 val raw = area?.let { frequencyIn(it, e.x, e.y) }
-                val spot = if (raw != null && area != null) pickSpot(raw, area) else null
+                val spot = if (area != null) pickSpot(e.x, area) else null
                 // uno spot agganciato si sintonizza esattamente (senza arrotondare al passo)
                 val target = spot?.freqHz ?: raw?.let { Spectrum.snap(it.toDouble(), stepHz()) }
                 cursorX = null; onHint?.invoke(null); invalidate()
@@ -439,10 +462,12 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
         lastX = x; lastY = y
         val area = dragArea
         val raw = area?.let { frequencyIn(it, x, y) }
-        val spot = if (raw != null && area != null) pickSpot(raw, area) else null
+        val spot = if (area != null) pickSpot(x, area) else null
         if (spot != null && !Spots.same(spot, lockedSpot)) {
-            flashSpot = spot; flashAt = monotonic()      // nominativo grande per ~1 s
-            onSpotLock?.invoke(spot)                      // una sola vibrazione per aggancio
+            val now = monotonic()
+            flashSpot = spot; flashAt = now              // nominativo grande per ~1 s
+            // una vibrazione per aggancio, ma non più di una ogni LOCK_MIN_GAP s (spot quasi sovrapposti: niente raffica)
+            if (now - lastLockAt >= LOCK_MIN_GAP) { lastLockAt = now; onSpotLock?.invoke(spot) }
         }
         lockedSpot = spot
         val f = spot?.freqHz ?: raw?.let { Spectrum.snap(it.toDouble(), stepHz()) }
@@ -471,5 +496,7 @@ class ScopeView(context: Context, private val model: ScopeModel) : View(context)
     private companion object {
         const val FLASH_HOLD = 1.0
         const val FLASH_FADE = 0.6
+        const val LOCK_MIN_GAP = 0.12     // s tra due vibrazioni di aggancio
+        const val PRECISE_MAX_DP = 6      // = MainActivity.DX_RADIUS_DP[0] ("Preciso")
     }
 }

@@ -320,18 +320,42 @@ object Spots {
     }
 
     /**
-     * Spot a cui agganciarsi con il dito a [raw] Hz, entro [tolHz]; [current] = spot già agganciato (o null).
-     * Isteresi: agganciati, si resta sullo spot finché il dito non si allontana di 1,4 volte il raggio, e si passa
-     * a un altro solo se è nettamente più vicino (niente vibrazioni ripetute se il dito trema o resta fermo).
+     * Spot a cui agganciarsi con il dito a [raw] Hz; [current] = spot già agganciato (o null).
+     *
+     * - Bersaglio esatto: lo spot più vicino entro [tolHz] ha sempre la priorità.
+     * - Fallback controllato ([looseHz] > [tolHz], usato dalla sensibilità "Preciso"): se la finestra stretta è vuota si
+     *   guarda l'intorno fino a [looseHz], ma si aggancia solo se c'è UN candidato netto (il secondo è almeno 1,5 volte
+     *   più lontano): altrimenti nessun aggancio, niente scelte a caso tra due spot quasi equidistanti.
+     * - Isteresi: agganciati, si resta sullo spot finché il dito non si allontana di 1,4 volte il raggio più largo
+     *   ([looseHz]); si passa a un altro solo se è più vicino al dito di un margine proporzionale alla distanza TRA i
+     *   due spot (¼ della distanza, al massimo ¼ del raggio). Così con molti spot ravvicinati l'aggancio segue il dito
+     *   senza restare sul precedente, e al punto di mezzo non rimbalza avanti e indietro.
      */
-    fun pick(spots: List<Spot>, raw: Int, tolHz: Int, current: Spot?): Spot? {
+    fun pick(spots: List<Spot>, raw: Int, tolHz: Int, current: Spot?, looseHz: Int = tolHz): Spot? {
         if (spots.isEmpty()) return null
-        val near = nearest(spots, raw, tolHz)
-        val cur = current ?: return near
+        val loose = maxOf(looseHz, tolHz)
+        val cand = nearest(spots, raw, tolHz) ?: fallback(spots, raw, tolHz, loose)
+        val cur = current?.takeIf { c -> spots.any { same(it, c) } } ?: return cand   // uno spot scaduto non resta agganciato
         val dc = abs(cur.freqHz - raw)
-        if (dc > tolHz * 14 / 10) return near
-        if (near == null || same(near, cur)) return cur
-        return if (abs(near.freqHz - raw) + tolHz / 4 < dc) near else cur
+        if (dc > loose * 14 / 10) return cand
+        if (cand == null || same(cand, cur)) return cur
+        val gap = abs(cand.freqHz - cur.freqHz)
+        val margin = minOf(tolHz / 4, gap / 4)
+        return if (abs(cand.freqHz - raw) + margin < dc) cand else cur
+    }
+
+    /** Candidato dell'intorno largo (tolHz < distanza <= looseHz), solo se netto: il secondo è >= 1,5 volte più lontano. */
+    private fun fallback(spots: List<Spot>, raw: Int, tolHz: Int, looseHz: Int): Spot? {
+        if (looseHz <= tolHz) return null
+        var best: Spot? = null
+        var bestD = Int.MAX_VALUE
+        var second = Int.MAX_VALUE
+        for (s in spots) {
+            val d = abs(s.freqHz - raw)
+            if (d > looseHz) continue
+            if (d < bestD) { second = bestD; best = s; bestD = d } else if (d < second) second = d
+        }
+        return if (best != null && (second == Int.MAX_VALUE || second.toLong() * 2 >= bestD.toLong() * 3)) best else null
     }
 
     fun same(a: Spot?, b: Spot?) = a != null && b != null && a.call == b.call && a.freqHz == b.freqHz

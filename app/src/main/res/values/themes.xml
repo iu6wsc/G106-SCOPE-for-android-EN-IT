@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Tema di AVVIO di MainActivity: sfondo scuro con il logo al centro, visibile subito all'apertura (nessuna schermata
-         bianca). MainActivity passa al tema normale (Theme.Material.NoActionBar) appena parte, vedi onCreate. -->
+    <!-- Tema di AVVIO di MainActivity (Android 8–11): sfondo scuro con il logo al centro, visibile subito all'apertura
+         (nessuna schermata bianca). MainActivity passa al tema normale (Theme.Material.NoActionBar) appena parte, vedi onCreate.
+         Le barre di sistema NON sono colorate qui apposta: restano come nel tema normale, così non cambiano all'avvio. -->
     <style name="Theme.G106.Splash" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@drawable/splash_window</item>
-        <item name="android:statusBarColor">@color/splash_bg</item>
-        <item name="android:navigationBarColor">@color/splash_bg</item>
     </style>
 </resources>

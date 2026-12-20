@@ -74,6 +74,10 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private val lookup = NameLookup(prefs)
     private var dirty = false
 
+    /** Auto self-spot sul DX-Cluster Telnet (impostazioni nelle preferenze; il Logbook non ne sa niente). */
+    private var statusRefresh: (() -> Unit)? = null
+    private val autoSpot = AutoSpotController(prefs, { host.log(it) }, { r -> a.runOnUiThread(r) }) { statusRefresh?.invoke() }
+
     private fun now() = System.currentTimeMillis() / 1000
     private fun px(v: Int) = kit.px(v)
 
@@ -504,8 +508,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         if (hz <= 0) { host.toast(s(R.string.lb_err_nofreq)); return }
         val (prog, ref) = programFor(refEdit.text.toString())
         val mode = currentMode()
-        lb.save(now(), QsoDraft(call, hz, mode, rstSent, rstRcvd, prog, ref))
+        val saved = lb.save(now(), QsoDraft(call, hz, mode, rstSent, rstRcvd, prog, ref)).second
         persist()
+        autoSpot.onQsoSaved(saved, lb.myCall)          // dopo il salvataggio; l'invio gira in un thread a parte
         if (nameKey.isNotEmpty() && nameKey == Spots.baseCall(call)) rememberName(call, nameText, nameUser)
         host.toast(s(R.string.lb_saved, call, Bands.of(hz).ifEmpty { Logbook.mhzText(hz) }, mode.label))
         host.log("Logbook: salvato $call ${Logbook.mhzText(hz)} MHz ${mode.label}")
@@ -561,6 +566,38 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         addView(v, kit.lp(kit.MATCH, kit.h(46), t = px(2)))
     }
 
+    /** Sezione «Auto self-spot» (solo in Mia attivazione): interruttore, soglia 1/3/5, nodo Telnet e micro-stato. */
+    private fun autoSpotSection(card: UiKit.Card, refill: () -> Unit) {
+        section(card, s(R.string.as_title), s(R.string.as_hint))
+        card.add(switchRow(s(R.string.as_toggle_t), s(R.string.as_toggle_s), autoSpot.enabled) {
+            autoSpot.enabled = !autoSpot.enabled; refill()
+        }, kit.lp(kit.MATCH, kit.h(72), t = px(4)))
+        if (!autoSpot.enabled) { statusRefresh = null; return }
+
+        card.add(kit.label(s(R.string.as_after), 13f, kit.text), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
+        val (seg, select) = kit.segmented(AutoSpotController.THRESHOLDS.map { it.toString() }) { i ->
+            autoSpot.threshold = AutoSpotController.THRESHOLDS[i]; refill()
+        }
+        card.add(seg, kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+        select(AutoSpotController.THRESHOLDS.indexOf(autoSpot.threshold).coerceAtLeast(0))
+
+        card.add(kit.label(s(R.string.as_node), 13f, kit.text), kit.lp(kit.MATCH, kit.WRAP, t = px(10)))
+        val hostF = field(s(R.string.as_host_h), autoSpot.host, false) { autoSpot.host = it }
+        hostF.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        val portF = field(s(R.string.as_port_h), autoSpot.portText, false) { autoSpot.portText = it }
+        portF.inputType = InputType.TYPE_CLASS_NUMBER
+        card.add(LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(hostF, kit.lp(0, kit.h(46), 2.4f, r = px(6)))
+            addView(portF, kit.lp(0, kit.h(46), 1f))
+        }, kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+
+        val st = kit.label(autoSpot.statusText(lang), 12f, kit.cyan)
+        card.add(st, kit.lp(kit.MATCH, kit.WRAP, t = px(8)))
+        statusRefresh = { st.text = autoSpot.statusText(lang) }
+        card.add(kit.label(s(R.string.as_note), 11f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
+    }
+
     fun showScreen() {
         val card = kit.Card(s(R.string.lb_title), s(R.string.lb_sub), tall = true)
         fun fill() {
@@ -596,7 +633,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
                 card.add(kit.label(s(R.string.lb_act_note), 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(4)))
                 card.add(warn, kit.lp(kit.MATCH, kit.WRAP))
                 check()
+                autoSpotSection(card) { fill() }
             } else {
+                statusRefresh = null
                 card.add(kit.label(s(R.string.lb_hunter_note), 12f, kit.dim), kit.lp(kit.MATCH, kit.WRAP, t = px(6)))
             }
             card.add(labeled(s(R.string.lb_mycall_l), field(s(R.string.lb_mycall_h), lb.myCall, true) {
@@ -838,8 +877,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             val refText = refF.text.toString()
             val (prog, ref) = if (existing != null && refText.trim().uppercase() == existing.theirRef) existing.theirProgram to existing.theirRef else Logbook.parseRef(refText)
             val kind = LogModes.rstKind(mode)
+            var added: Qso? = null
             if (existing == null) {
-                lb.save(now, QsoDraft(call, hz, mode, rsF.text.toString(), rrF.text.toString(), prog, ref, epoch))
+                added = lb.save(now, QsoDraft(call, hz, mode, rsF.text.toString(), rrF.text.toString(), prog, ref, epoch)).second
             } else {
                 lb.update(opId, existing.copy(
                     call = call, freqHz = hz, mode = mode, epochSec = epoch,
@@ -847,6 +887,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
                     theirProgram = prog, theirRef = ref))
             }
             persist()
+            added?.let { autoSpot.onQsoSaved(it, lb.myCall) }      // i QSO con data nel passato non contano (vedi AutoSpotController)
             // il nome resta solo nella rubrica dell'app (mai nel QSO né nell'ADIF)
             rememberName(call, NameBook.clean(nameF.text.toString()), nameTyped)
             card.dismiss(); changed()

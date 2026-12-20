@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Android 12+: la splash di sistema usa lo stesso sfondo e lo stesso logo dello splash dell'app. -->
+    <!-- Android 12+: lo splash è quello di sistema (fondo scuro + logo); l'app non disegna un secondo logo,
+         quindi non ci sono due loghi di dimensioni diverse. L'uscita la anima MainActivity (una sola dissolvenza). -->
     <style name="Theme.G106.Splash" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@drawable/splash_window</item>
-        <item name="android:statusBarColor">@color/splash_bg</item>
-        <item name="android:navigationBarColor">@color/splash_bg</item>
+        <item name="android:windowBackground">@color/splash_bg</item>
         <item name="android:windowSplashScreenBackground">@color/splash_bg</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
     </style>

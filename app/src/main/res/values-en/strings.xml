@@ -253,6 +253,7 @@
     <string name="c_no_freq">No frequency status from the radio.</string>
     <string name="c_time_set">Time set: %1$s UTC.</string>
     <string name="c_cleared">Journal erased. Set the UTC again before your next QSOs.</string>
+    <string name="c_values_mismatch">Firmware reports %1$s control values, the app map expects %2$s: radio controls left untouched for safety (details: Menu › Log).</string>
     <string name="c_to_rx">Switch to receive and repeat the operation.</string>
     <string name="lb_persist_fail">Logbook: save failed</string>
     <string name="lb_role_act">My activation</string>

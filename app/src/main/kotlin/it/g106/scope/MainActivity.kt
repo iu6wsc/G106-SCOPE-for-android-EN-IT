@@ -34,6 +34,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -201,8 +202,12 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ ciclo di vita
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Il tema di avvio (Theme.G106.Splash, scuro col logo) ha già riempito la finestra fino a qui: da ora l'app
+        // torna al suo tema normale, così l'aspetto di tutto il resto resta identico a prima.
+        setTheme(android.R.style.Theme_Material_NoActionBar)
         super.onCreate(savedInstanceState)
         buildUi()
+        if (savedInstanceState == null) showSplash()
         val f = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -213,6 +218,40 @@ class MainActivity : Activity() {
         try { if (logFile.length() > MAX_LOG_FILE) logFile.delete() } catch (_: Exception) {}
         log("Avvio app (Android ${Build.VERSION.SDK_INT})")
         handleIntent(intent)
+    }
+
+    // ------------------------------------------------------------------ splash di avvio
+    private var splash: View? = null
+    private val hideSplash = Runnable {
+        val v = splash ?: return@Runnable
+        v.animate().alpha(0f).setDuration(SPLASH_FADE_MS).withEndAction { removeSplash() }.start()
+    }
+
+    /**
+     * Logo breve sopra la schermata principale, solo all'avvio a freddo. Non blocca nulla: la UI e il collegamento USB/CAT
+     * si inizializzano normalmente qui sotto, l'overlay non intercetta i tocchi e sparisce da solo con una dissolvenza.
+     * Stesso sfondo e stesso logo della finestra di avvio → nessuno stacco né sfarfallio.
+     */
+    private fun showSplash() {
+        val v = FrameLayout(this).apply {
+            setBackgroundColor(kit.bg)
+            isClickable = false
+            val logo = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_splash_logo)
+                setContentDescription(s(R.string.app_name))
+            }
+            addView(logo, FrameLayout.LayoutParams(px(SPLASH_LOGO_DP), px(SPLASH_LOGO_DP), Gravity.CENTER))
+        }
+        addContentView(v, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        splash = v
+        ui.postDelayed(hideSplash, SPLASH_HOLD_MS)
+    }
+
+    private fun removeSplash() {
+        val v = splash ?: return
+        splash = null
+        ui.removeCallbacks(hideSplash)
+        (v.parent as? ViewGroup)?.removeView(v)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -257,6 +296,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        ui.removeCallbacks(hideSplash)
         try { unregisterReceiver(usbReceiver) } catch (_: Exception) {}
         feed.stop(clear = true)
         link?.stopLink()
@@ -1498,6 +1538,7 @@ class MainActivity : Activity() {
         Tr(Regex("^Nessuno stato di frequenza dalla radio\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_no_freq),
         Tr(Regex("^Ora impostata: (.+?) UTC\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_time_set),
         Tr(Regex("^Giornale cancellato\\. Reimpostare l'UTC prima dei prossimi QSO\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_cleared),
+        Tr(Regex("^Il firmware riporta (.+?) valori di controllo, la mappa dell'app ne prevede (.+?): controlli radio non aggiornati per sicurezza \\(dettagli: Menu › Log\\)\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_values_mismatch),
         Tr(Regex("^Passare in ricezione e ripetere l'operazione\\.$", RegexOption.DOT_MATCHES_ALL), R.string.c_to_rx),
         )
         const val ACTION_USB_PERMISSION = "it.g106.scope.USB_PERMISSION"
@@ -1506,6 +1547,9 @@ class MainActivity : Activity() {
         const val MAX_LOG_LINES = 400
         const val GAP_LOG_SECONDS = 0.5
         const val MAX_LOG_FILE = 300_000L
+        const val SPLASH_HOLD_MS = 700L   // logo fermo; + SPLASH_FADE_MS di dissolvenza ≈ 0,95 s in tutto
+        const val SPLASH_FADE_MS = 250L
+        const val SPLASH_LOGO_DP = 240
         /** Raggio d'aggancio sullo schermo (Preciso / Normale / Largo), in dp. */
         val DX_RADIUS_DP = intArrayOf(6, 10, 16)
         val DX_AGES = listOf(10, 30, 60)

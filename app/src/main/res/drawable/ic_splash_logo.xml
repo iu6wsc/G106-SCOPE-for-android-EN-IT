@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Logo dell'app (originale): spettro con waterfall dentro un disco, nei colori del tema.
+     Tela 240dp; il disegno sta nel cerchio centrale di 160dp (zona sempre visibile della splash di Android 12+). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp"
+    android:height="240dp"
+    android:viewportWidth="240"
+    android:viewportHeight="240">
+    <!-- disco e anello -->
+    <path
+        android:fillColor="#10243D"
+        android:pathData="M48,120 a72,72 0 1,0 144,0 a72,72 0 1,0 -144,0 z" />
+    <path
+        android:strokeColor="#19D3F3"
+        android:strokeWidth="3"
+        android:pathData="M50,120 a70,70 0 1,0 140,0 a70,70 0 1,0 -140,0 z" />
+    <!-- spettro -->
+    <path
+        android:fillColor="#19D3F3"
+        android:pathData="M76,132 L76,122 L86,116 L92,124 L100,98 L107,114 L114,82 L121,112 L128,100 L135,118 L143,108 L150,120 L164,116 L164,132 Z" />
+    <!-- linea di base -->
+    <path
+        android:strokeColor="#FFB020"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:pathData="M74,133 L166,133" />
+    <!-- righe di waterfall che sfumano -->
+    <path
+        android:strokeColor="#8019D3F3"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M82,141 L158,141" />
+    <path
+        android:strokeColor="#4D19D3F3"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M88,149 L152,149" />
+    <path
+        android:strokeColor="#2619D3F3"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M96,157 L144,157" />
+</vector>

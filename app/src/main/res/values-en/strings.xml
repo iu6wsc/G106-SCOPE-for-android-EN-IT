@@ -366,4 +366,24 @@
     <string name="lb_picker_m">Cannot open the file picker: %1$s</string>
     <string name="lb_saved_adi">ADIF file saved</string>
     <string name="lb_save_fail">Save failed</string>
+    <string name="as_title">Auto self-spot (DX Cluster Telnet)</string>
+    <string name="as_hint">My activation only. Posts your spot to the Telnet node you choose; POTA and SOTA spots stay manual.</string>
+    <string name="as_toggle_t">Auto self-spot</string>
+    <string name="as_toggle_s">Automatic spot on the node</string>
+    <string name="as_after">QSOs on the same frequency before spotting</string>
+    <string name="as_node">Telnet node: host and port</string>
+    <string name="as_host_h">host, e.g. node.example.org</string>
+    <string name="as_port_h">port</string>
+    <string name="as_note">Zone ±3 kHz: at most one new spot every 30 minutes. If you change band or move more than 3 kHz the count restarts and a spot is possible again right away. Login with your callsign only (never a password), unencrypted Telnet connection.</string>
+    <string name="as_st_idle">QSOs %1$s/%2$s on this frequency</string>
+    <string name="as_st_sending">Sending spot…</string>
+    <string name="as_st_sent">Spot sent at %1$s UTC · QSOs %2$s/%3$s</string>
+    <string name="as_st_cool">Spot sent at %1$s UTC · next in %2$s min</string>
+    <string name="as_err_nocall">Error: enter your callsign under “My callsign”</string>
+    <string name="as_err_nohost">Error: invalid node host or port</string>
+    <string name="as_err_conn">Error: could not connect to the node</string>
+    <string name="as_err_timeout">Error: the node is not responding (timeout)</string>
+    <string name="as_err_login">Error: the node did not accept the login (password or details required)</string>
+    <string name="as_err_node">Error: the node rejected the spot</string>
+    <string name="as_err_other">Error: sending failed</string>
 </resources>

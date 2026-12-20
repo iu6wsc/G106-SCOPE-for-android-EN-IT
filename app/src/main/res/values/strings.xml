@@ -366,4 +366,24 @@
     <string name="lb_picker_m">Impossibile aprire il selettore: %1$s</string>
     <string name="lb_saved_adi">File ADIF salvato</string>
     <string name="lb_save_fail">Salvataggio non riuscito</string>
+    <string name="as_title">Auto self-spot (DX Cluster Telnet)</string>
+    <string name="as_hint">Solo con «Mia attivazione». Invia il tuo spot al nodo Telnet scelto; gli spot POTA e SOTA restano manuali.</string>
+    <string name="as_toggle_t">Auto self-spot</string>
+    <string name="as_toggle_s">Spot automatico sul nodo</string>
+    <string name="as_after">QSO sulla stessa frequenza prima dello spot</string>
+    <string name="as_node">Nodo Telnet: host e porta</string>
+    <string name="as_host_h">host, es. nodo.esempio.org</string>
+    <string name="as_port_h">porta</string>
+    <string name="as_note">Zona ±3 kHz: un nuovo spot al massimo ogni 30 minuti. Se cambi banda o ti sposti oltre 3 kHz il conteggio riparte e lo spot torna subito possibile. Login col tuo nominativo (mai password), connessione Telnet non cifrata.</string>
+    <string name="as_st_idle">QSO %1$s/%2$s su questa frequenza</string>
+    <string name="as_st_sending">Invio dello spot in corso…</string>
+    <string name="as_st_sent">Spot inviato alle %1$s UTC · QSO %2$s/%3$s</string>
+    <string name="as_st_cool">Spot inviato alle %1$s UTC · prossimo tra %2$s min</string>
+    <string name="as_err_nocall">Errore: scrivi il tuo nominativo in «Mio nominativo»</string>
+    <string name="as_err_nohost">Errore: host o porta del nodo non validi</string>
+    <string name="as_err_conn">Errore: connessione al nodo non riuscita</string>
+    <string name="as_err_timeout">Errore: il nodo non risponde (timeout)</string>
+    <string name="as_err_login">Errore: il nodo non accetta il login (password o dati richiesti)</string>
+    <string name="as_err_node">Errore: il nodo ha rifiutato lo spot</string>
+    <string name="as_err_other">Errore: invio non riuscito</string>
 </resources>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Stesso blu notte del tema dell'app (UiKit.bg): lo splash e la schermata principale non "sfarfallano". -->
+    <color name="splash_bg">#08111E</color>
+</resources>

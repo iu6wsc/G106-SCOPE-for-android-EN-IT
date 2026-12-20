@@ -8,6 +8,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -30,6 +33,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -206,8 +210,12 @@ class MainActivity : Activity() {
         // torna al suo tema normale, così l'aspetto di tutto il resto resta identico a prima.
         setTheme(android.R.style.Theme_Material_NoActionBar)
         super.onCreate(savedInstanceState)
+        val coldStart = savedInstanceState == null
+        // Android 12+: lo splash è quello di sistema (stesso fondo e stesso logo del tema), noi gestiamo solo l'uscita.
+        // Android 8–11: la finestra mostra già il logo; sopra la UI mettiamo un overlay identico che esce con la stessa animazione.
+        if (Build.VERSION.SDK_INT >= 31) prepareSystemSplashExit(coldStart)
         buildUi()
-        if (savedInstanceState == null) showSplash()
+        if (Build.VERSION.SDK_INT < 31 && coldStart) showSplashOverlay()
         val f = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -221,37 +229,70 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------ splash di avvio
-    private var splash: View? = null
-    private val hideSplash = Runnable {
-        val v = splash ?: return@Runnable
-        v.animate().alpha(0f).setDuration(SPLASH_FADE_MS).withEndAction { removeSplash() }.start()
+    // Un solo logo, una sola animazione: il logo è fermo per SPLASH_HOLD_MS, poi UN'unica interpolazione continua
+    // (dissolvenza + ingrandimento lievissimo, pivot fisso al centro del logo) fino alla schermata principale.
+    // Niente secondo logo di dimensione diversa, niente ridisegni a metà. Nulla qui sotto blocca l'avvio dell'app:
+    // la UI e il collegamento USB/CAT si inizializzano normalmente, l'overlay non intercetta i tocchi.
+    private var splashOverlay: View? = null
+    private var splashStart: Runnable? = null
+    private var splashAnim: ValueAnimator? = null
+
+    /** Android 12+: tiene la splash di sistema per SPLASH_HOLD_MS e poi la fa uscire con l'animazione unica. */
+    private fun prepareSystemSplashExit(coldStart: Boolean) {
+        splashScreen.setOnExitAnimationListener { sv ->
+            val icon: View? = sv.iconView
+            playSplashExit(sv, icon, if (coldStart) SPLASH_HOLD_MS else 0L) {
+                try { sv.remove() } catch (_: Exception) {}
+            }
+        }
     }
 
-    /**
-     * Logo breve sopra la schermata principale, solo all'avvio a freddo. Non blocca nulla: la UI e il collegamento USB/CAT
-     * si inizializzano normalmente qui sotto, l'overlay non intercetta i tocchi e sparisce da solo con una dissolvenza.
-     * Stesso sfondo e stesso logo della finestra di avvio → nessuno stacco né sfarfallio.
-     */
-    private fun showSplash() {
+    /** Android 8–11: overlay a tutta finestra, stessa geometria della finestra di avvio (logo 240 dp al centro). */
+    private fun showSplashOverlay() {
+        val size = px(SPLASH_LOGO_DP)
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_splash_logo)
+            setContentDescription(s(R.string.app_name))
+            pivotX = size / 2f      // pivot fisso al centro: nessuno "snap" durante l'ingrandimento
+            pivotY = size / 2f
+        }
         val v = FrameLayout(this).apply {
             setBackgroundColor(kit.bg)
             isClickable = false
-            val logo = ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_splash_logo)
-                setContentDescription(s(R.string.app_name))
-            }
-            addView(logo, FrameLayout.LayoutParams(px(SPLASH_LOGO_DP), px(SPLASH_LOGO_DP), Gravity.CENTER))
+            addView(logo, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
         }
-        addContentView(v, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        splash = v
-        ui.postDelayed(hideSplash, SPLASH_HOLD_MS)
+        // Sulla decorView (tutta la finestra, anche sotto le barre di sistema): il centro coincide con quello della finestra di avvio.
+        (window.decorView as ViewGroup).addView(
+            v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        splashOverlay = v
+        playSplashExit(v, logo, SPLASH_HOLD_MS) {
+            splashOverlay = null
+            (v.parent as? ViewGroup)?.removeView(v)
+        }
     }
 
-    private fun removeSplash() {
-        val v = splash ?: return
-        splash = null
-        ui.removeCallbacks(hideSplash)
-        (v.parent as? ViewGroup)?.removeView(v)
+    /** L'unica animazione: alpha 1→0 del contenitore e scala 1→1+SPLASH_SCALE del logo, stesso tempo, stesso interpolatore. */
+    private fun playSplashExit(container: View, logo: View?, holdMs: Long, onEnd: () -> Unit) {
+        val start = Runnable {
+            splashStart = null
+            if (logo != null && logo.width > 0) { logo.pivotX = logo.width / 2f; logo.pivotY = logo.height / 2f }
+            val a = ValueAnimator.ofFloat(0f, 1f)
+            a.duration = SPLASH_EXIT_MS
+            a.interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)   // decelerazione morbida, nessuna partenza a scatto
+            a.addUpdateListener { anim ->
+                val p = anim.animatedValue as Float
+                container.alpha = 1f - p
+                if (logo != null) { logo.scaleX = 1f + SPLASH_SCALE * p; logo.scaleY = 1f + SPLASH_SCALE * p }
+            }
+            a.addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) { splashAnim = null; onEnd() }
+            })
+            splashAnim = a
+            a.start()
+        }
+        splashStart = start
+        if (holdMs > 0) ui.postDelayed(start, holdMs) else ui.post(start)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -296,7 +337,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        ui.removeCallbacks(hideSplash)
+        splashStart?.let { ui.removeCallbacks(it) }
+        try { splashAnim?.cancel() } catch (_: Exception) {}
         try { unregisterReceiver(usbReceiver) } catch (_: Exception) {}
         feed.stop(clear = true)
         link?.stopLink()
@@ -1547,8 +1589,9 @@ class MainActivity : Activity() {
         const val MAX_LOG_LINES = 400
         const val GAP_LOG_SECONDS = 0.5
         const val MAX_LOG_FILE = 300_000L
-        const val SPLASH_HOLD_MS = 700L   // logo fermo; + SPLASH_FADE_MS di dissolvenza ≈ 0,95 s in tutto
-        const val SPLASH_FADE_MS = 250L
+        const val SPLASH_HOLD_MS = 750L   // logo fermo; + SPLASH_EXIT_MS di uscita ≈ 1,2 s in tutto
+        const val SPLASH_EXIT_MS = 450L
+        const val SPLASH_SCALE = 0.06f    // ingrandimento finale del logo (+6 %)
         const val SPLASH_LOGO_DP = 240
         /** Raggio d'aggancio sullo schermo (Preciso / Normale / Largo), in dp. */
         val DX_RADIUS_DP = intArrayOf(6, 10, 16)

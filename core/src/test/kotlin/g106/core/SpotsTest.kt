@@ -151,10 +151,10 @@ class SpotsTest {
     }
 
     /** Simula un dito che scorre: conta quante volte "scatta" un nuovo aggancio (= quante vibrazioni). */
-    private fun drag(spots: List<Spot>, path: List<Int>, tol: Int): Pair<Int, List<String?>> {
+    private fun drag(spots: List<Spot>, path: List<Int>, tol: Int, loose: Int = tol): Pair<Int, List<String?>> {
         var cur: Spot? = null; var locks = 0; val seen = ArrayList<String?>()
         for (f in path) {
-            val p = Spots.pick(spots, f, tol, cur)
+            val p = Spots.pick(spots, f, tol, cur, loose)
             if (p != null && !Spots.same(p, cur)) locks++
             cur = p; seen.add(p?.call)
         }
@@ -178,6 +178,66 @@ class SpotsTest {
         // nessuno spot nei dintorni: nessun aggancio
         assertEquals(0, drag(s, listOf(14_070_000, 14_071_000, 14_080_000), 300).first)
         assertNull(Spots.pick(emptyList(), 14_074_000, 300, null))
+    }
+
+    @Test fun denseSpotsFollowTheFinger() {
+        // 6 spot a 60 Hz l'uno dall'altro, raggio 300 Hz: l'aggancio deve seguire il dito verso destra senza restare indietro
+        val s = (0..5).map { sp("S${it}AAA", 14_074_000 + it * 60) }
+        var cur: Spot? = null
+        var last = -1
+        for (f in 14_074_000..14_074_300 step 10) {
+            cur = Spots.pick(s, f, 300, cur)
+            val idx = cur!!.call.substring(1, 2).toInt()
+            assertTrue("non torna indietro", idx >= last)
+            last = idx
+            val nearestIdx = s.indices.minByOrNull { Math.abs(s[it].freqHz - f) }!!
+            assertTrue("a $f Hz agganciato S$idx, il più vicino è S$nearestIdx", Math.abs(idx - nearestIdx) <= 1)
+        }
+        assertEquals("S5AAA", cur!!.call)
+        // e verso sinistra
+        for (f in 14_074_300 downTo 14_074_000 step 10) cur = Spots.pick(s, f, 300, cur)
+        assertEquals("S0AAA", cur!!.call)
+    }
+
+    @Test fun denseSpotsNoFlickerAtMidpoint() {
+        val s = listOf(sp("A1AAA", 14_074_000), sp("B2BBB", 14_074_100))
+        // il dito trema di +-8 Hz attorno al punto di mezzo (50 Hz): al massimo uno o due agganci in tutto
+        val path = listOf(14_074_000, 14_074_030, 14_074_058, 14_074_042, 14_074_058, 14_074_042, 14_074_050, 14_074_058, 14_074_042)
+        assertTrue(drag(s, path, 300).first <= 2)
+        // il dito arriva davvero sul secondo spot: deve agganciarlo
+        assertEquals("B2BBB", drag(s, listOf(14_074_000, 14_074_060, 14_074_100), 300).second.last())
+    }
+
+    @Test fun expiredSpotDoesNotStayLocked() {
+        val a = sp("A1AAA", 14_074_000); val b = sp("B2BBB", 14_074_200)
+        assertEquals("A1AAA", Spots.pick(listOf(a, b), 14_074_000, 300, a)!!.call)
+        // lo spot agganciato non c'è più nella lista: non resta agganciato, il dito è vicino a B
+        assertEquals("B2BBB", Spots.pick(listOf(b), 14_074_100, 300, a)!!.call)
+        assertNull(Spots.pick(listOf(b), 14_074_000 - 900, 300, a))
+    }
+
+    @Test fun preciseModeFallbackIsControlled() {
+        val tol = 100; val loose = 200
+        // finestra stretta vuota ma un candidato netto nell'intorno: si aggancia
+        val one = listOf(sp("A1AAA", 14_074_150))
+        assertNull(Spots.pick(one, 14_074_000, tol, null))
+        assertEquals("A1AAA", Spots.pick(one, 14_074_000, tol, null, loose)!!.call)
+        // oltre l'intorno: nessun aggancio
+        assertNull(Spots.pick(one, 14_073_900, tol, null, loose))
+        // due spot quasi equidistanti nell'intorno: nessuna scelta a caso
+        val two = listOf(sp("A1AAA", 14_074_150), sp("B2BBB", 14_073_840))
+        assertNull(Spots.pick(two, 14_074_000, tol, null, loose))
+        // ... ma se uno è nettamente più vicino, vince
+        val clear = listOf(sp("A1AAA", 14_074_120), sp("B2BBB", 14_073_810))
+        assertEquals("A1AAA", Spots.pick(clear, 14_074_000, tol, null, loose)!!.call)
+        // il bersaglio esatto ha sempre la priorità sul fallback
+        val both = listOf(sp("A1AAA", 14_074_080), sp("B2BBB", 14_073_860))
+        assertEquals("A1AAA", Spots.pick(both, 14_074_000, tol, null, loose)!!.call)
+        // rilascio pulito: una volta agganciato si resta fino a 1,4 x raggio largo, poi nessun rimbalzo
+        val path = listOf(14_074_000, 14_074_050, 14_074_150, 14_074_300, 14_074_440, 14_074_460, 14_074_440, 14_074_460)
+        val r = drag(one, path, tol, loose)
+        assertEquals(1, r.first)
+        assertEquals("A1AAA", r.second[2]); assertNull(r.second[4]); assertNull(r.second[7])
     }
 
     @Test fun detailLine() {

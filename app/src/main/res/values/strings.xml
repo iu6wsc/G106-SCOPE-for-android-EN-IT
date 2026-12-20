@@ -253,6 +253,7 @@
     <string name="c_no_freq">Nessuno stato di frequenza dalla radio.</string>
     <string name="c_time_set">Ora impostata: %1$s UTC.</string>
     <string name="c_cleared">Giornale cancellato. Reimpostare l\'UTC prima dei prossimi QSO.</string>
+    <string name="c_values_mismatch">Il firmware riporta %1$s valori di controllo, la mappa dell\'app ne prevede %2$s: controlli radio non aggiornati per sicurezza (dettagli: Menu › Log).</string>
     <string name="c_to_rx">Passare in ricezione e ripetere l\'operazione.</string>
     <string name="lb_persist_fail">Logbook: salvataggio non riuscito</string>
     <string name="lb_role_act">Mia attivazione</string>

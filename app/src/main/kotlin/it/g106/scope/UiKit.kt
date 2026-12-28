@@ -5,6 +5,7 @@ import android.app.Dialog
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -16,6 +17,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowManager
 import android.widget.Button
@@ -160,7 +162,28 @@ class UiKit(val a: Activity) {
     // ---- menu a scomparsa
     class MenuEntry(val title: String, val sub: String, val enabled: Boolean = true, val action: () -> Unit)
 
+    // Menu aperto in questo momento (serve per ricalcolarlo quando cambiano orientamento o dimensioni della finestra)
+    private var menuPw: PopupWindow? = null
+    private var menuAnchor: View? = null
+    private var menuEntries: List<MenuEntry> = emptyList()
+
     fun popupMenu(anchor: View, entries: List<MenuEntry>) {
+        menuAnchor = anchor
+        menuEntries = entries
+        showMenuPopup()
+    }
+
+    /**
+     * Costruisce e mostra il menu con misure calcolate ADESSO: larghezza e altezza massima dipendono dall'area realmente
+     * visibile della finestra (senza barre di sistema, tastiera e ritagli) e dalla posizione del pulsante, non dall'altezza
+     * dello schermo. Se le voci non ci stanno il menu scorre, e finisce sempre dentro lo schermo.
+     */
+    private fun showMenuPopup() {
+        val anchor = menuAnchor ?: return
+        val entries = menuEntries
+        menuPw?.let { it.setOnDismissListener(null); it.dismiss() }
+        menuPw = null
+
         val col = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL; background = rounded(card, 16, panelHi); setPadding(px(6), px(6), px(6), px(6))
         }
@@ -177,15 +200,49 @@ class UiKit(val a: Activity) {
             }
             col.addView(item, lp(MATCH, h(58)))
         }
-        val w = minOf(h(280), screenW - px(16))
-        // con molte voci su schermi bassi (telefono in orizzontale) il menu scorre invece di uscire dallo schermo
-        val maxH = screenH - px(72)
-        val tall = entries.size * h(58) + px(12) > maxH
-        val content: View = if (tall) ScrollView(a).apply { addView(col) } else col
+
+        val frame = Rect()
+        anchor.getWindowVisibleDisplayFrame(frame)                 // area utile: senza barre di stato/navigazione e tastiera
+        val pos = IntArray(2)
+        anchor.getLocationOnScreen(pos)
+        val margin = px(8); val gap = px(6)
+        val w = minOf(h(280), frame.width() - 2 * margin)
+        val below = frame.bottom - (pos[1] + anchor.height + gap) - margin
+        val maxH = maxOf(below, minOf(px(160), frame.height() - 2 * margin))
+        val tall = entries.size * h(58) + px(12) > maxH            // con molte voci su schermi bassi il menu scorre
+        val content: View = if (tall) ScrollView(a).apply { isVerticalScrollBarEnabled = true; addView(col) } else col
         pw = PopupWindow(content, w, if (tall) maxH else WRAP, true).apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); isOutsideTouchable = true; elevation = px(12).toFloat()
         }
-        pw.showAsDropDown(anchor, 0, px(6), Gravity.END)
+        pw.setOnDismissListener { if (menuPw === pw) { menuPw = null; menuAnchor = null } }
+        menuPw = pw
+        pw.showAsDropDown(anchor, 0, gap, Gravity.END)
+    }
+
+    /**
+     * Da chiamare quando la finestra cambia (rotazione, multi-finestra): se il menu è aperto lo chiude subito e lo riapre
+     * appena la nuova disposizione è pronta, con altezza, larghezza e posizione ricalcolate per il nuovo spazio.
+     */
+    fun relayoutPopup() {
+        val pw = menuPw ?: return
+        val anchor = menuAnchor ?: return
+        pw.setOnDismissListener(null)
+        try { pw.dismiss() } catch (_: Exception) {}
+        menuPw = null
+        var done = false
+        val reopen = Runnable {
+            if (done) return@Runnable
+            done = true
+            // un fotogramma dopo: la finestra ha già le misure del nuovo orientamento
+            anchor.post { if (menuAnchor === anchor && anchor.isAttachedToWindow && menuPw == null) showMenuPopup() }
+        }
+        anchor.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                try { anchor.viewTreeObserver.removeOnGlobalLayoutListener(this) } catch (_: Exception) {}
+                reopen.run()
+            }
+        })
+        handler.postDelayed(reopen, 400)                            // se nessun nuovo layout arriva, si riapre comunque
     }
 
     // ---- dialoghi "card"

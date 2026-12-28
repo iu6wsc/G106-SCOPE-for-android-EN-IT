@@ -45,7 +45,7 @@
     <string name="menu_controls">Управление радио</string>
     <string name="menu_controls_s">Громкость, фильтры, CW, память, тексты</string>
     <string name="menu_ft8">FT8</string>
-    <string name="menu_ft8_s">Синхр. времени · загрузка или удаление QSO</string>
+    <string name="menu_ft8_s">Время · загрузка и удаление QSO</string>
     <string name="menu_dx">DX-кластер</string>
     <string name="menu_dx_on">ВКЛ · %1$s</string>
     <string name="menu_dx_off">ВЫКЛ · споты на водопаде и спектре</string>

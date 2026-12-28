@@ -179,7 +179,11 @@ class MainActivity : Activity() {
         for (e in TR) {
             val m = e.rx.matchEntire(head) ?: continue
             val out = s(e.id, *m.groupValues.drop(1).toTypedArray())
-            return out + if (lang.isItalian) tail else tail.replace(" [causa:", " [cause:")
+            return out + when (lang.code) {
+                Lang.EN -> tail.replace(" [causa:", " [cause:")
+                Lang.RU -> tail.replace(" [causa:", " [причина:")
+                else -> tail
+            }
         }
         return text
     }
@@ -547,8 +551,9 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ lingua
     private fun chooseLanguage() {
-        kit.chooser(s(R.string.lang_title), listOf(s(R.string.lang_it), s(R.string.lang_en)), if (lang.isItalian) 0 else 1) { i ->
-            val c = if (i == 0) Lang.IT else Lang.EN
+        val codes = listOf(Lang.IT, Lang.EN, Lang.RU)
+        kit.chooser(s(R.string.lang_title), listOf(s(R.string.lang_it), s(R.string.lang_en), s(R.string.lang_ru)), codes.indexOf(lang.code).coerceAtLeast(0)) { i ->
+            val c = codes[i]
             if (c != lang.code) applyLanguage(c)
         }
     }

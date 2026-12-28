@@ -353,6 +353,7 @@ class MainActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         arrange()
+        kit.relayoutPopup()        // menu aperto: si ricalcolano altezza, larghezza e posizione per il nuovo orientamento
     }
 
     // ------------------------------------------------------------------ viste: creazione

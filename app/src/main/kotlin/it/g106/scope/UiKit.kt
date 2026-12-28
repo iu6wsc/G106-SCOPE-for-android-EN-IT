@@ -11,6 +11,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -18,6 +19,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.view.Window
 import android.view.WindowManager
 import android.widget.Button
@@ -166,6 +168,7 @@ class UiKit(val a: Activity) {
     private var menuPw: PopupWindow? = null
     private var menuAnchor: View? = null
     private var menuEntries: List<MenuEntry> = emptyList()
+    private var menuRootWatch: Pair<View, View.OnLayoutChangeListener>? = null
 
     fun popupMenu(anchor: View, entries: List<MenuEntry>) {
         menuAnchor = anchor
@@ -201,22 +204,96 @@ class UiKit(val a: Activity) {
             col.addView(item, lp(MATCH, h(58)))
         }
 
-        val frame = Rect()
-        anchor.getWindowVisibleDisplayFrame(frame)                 // area utile: senza barre di stato/navigazione e tastiera
+        val area = usableFrame(anchor)                             // finestra reale ∩ area visibile − barre/cutout
         val pos = IntArray(2)
         anchor.getLocationOnScreen(pos)
         val margin = px(8); val gap = px(6)
-        val w = minOf(h(280), frame.width() - 2 * margin)
-        val below = frame.bottom - (pos[1] + anchor.height + gap) - margin
-        val maxH = maxOf(below, minOf(px(160), frame.height() - 2 * margin))
-        val tall = entries.size * h(58) + px(12) > maxH            // con molte voci su schermi bassi il menu scorre
+        val w = minOf(h(280), area.width() - 2 * margin)
+        val anchorBottom = pos[1] + anchor.height
+        val below = area.bottom - (anchorBottom + gap) - margin
+        val above = (pos[1] - gap) - area.top - margin
+        val contentH = entries.size * h(58) + px(12)
+        // sotto il pulsante se ci sta (o se sopra c'è meno posto), altrimenti sopra: succede con le finestre piccole dei foldable
+        val up = below < minOf(contentH, px(220)) && above > below
+        val room = maxOf(if (up) above else below, minOf(px(160), area.height() - 2 * margin))
+        val tall = contentH > room                                 // con molte voci su schermi bassi il menu scorre
+        val popH = if (tall) room else contentH
         val content: View = if (tall) ScrollView(a).apply { isVerticalScrollBarEnabled = true; addView(col) } else col
-        pw = PopupWindow(content, w, if (tall) maxH else WRAP, true).apply {
+        pw = PopupWindow(content, w, if (tall) room else WRAP, true).apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); isOutsideTouchable = true; elevation = px(12).toFloat()
         }
-        pw.setOnDismissListener { if (menuPw === pw) { menuPw = null; menuAnchor = null } }
+        pw.setOnDismissListener {
+            if (menuPw === pw) {
+                menuPw = null; menuAnchor = null
+                menuRootWatch?.let { (v, l) -> v.removeOnLayoutChangeListener(l) }; menuRootWatch = null
+            }
+        }
         menuPw = pw
-        pw.showAsDropDown(anchor, 0, gap, Gravity.END)
+        // allineato al bordo destro del pulsante, ma sempre dentro l'area utile (niente sotto cutout, cerniera o bordo)
+        val anchorRight = pos[0] + anchor.width
+        val hi = area.right - margin - anchorRight
+        val lo = minOf(area.left + margin + w - anchorRight, hi)
+        val xoff = 0.coerceIn(lo, hi)
+        val yoff = if (up) -(anchor.height + gap + popH) else gap
+        pw.showAsDropDown(anchor, xoff, yoff, Gravity.END)
+        watchWindow(anchor)
+    }
+
+    /**
+     * Area realmente utilizzabile dal popup, in coordinate schermo: la finestra VERA dell'app (su un foldable può essere
+     * più piccola dello schermo: metà schermo, multi-finestra), tolti inset di barre di sistema e cutout (fotocamera,
+     * cerniera), e intersecata con l'area visibile (tastiera compresa).
+     */
+    private fun usableFrame(anchor: View): Rect {
+        val vis = Rect()
+        anchor.getWindowVisibleDisplayFrame(vis)
+        val root = anchor.rootView
+        val rl = IntArray(2)
+        root.getLocationOnScreen(rl)
+        val r = Rect(rl[0], rl[1], rl[0] + root.width, rl[1] + root.height)
+        var l = 0; var tp = 0; var rt = 0; var bt = 0
+        val ins = anchor.rootWindowInsets
+        if (ins != null) {
+            var done = false
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    val i = ins.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    l = i.left; tp = i.top; rt = i.right; bt = i.bottom; done = true
+                } catch (_: Exception) {}
+            }
+            if (!done) {
+                @Suppress("DEPRECATION") run {
+                    l = ins.systemWindowInsetLeft; tp = ins.systemWindowInsetTop
+                    rt = ins.systemWindowInsetRight; bt = ins.systemWindowInsetBottom
+                }
+                if (Build.VERSION.SDK_INT >= 28) ins.displayCutout?.let {
+                    l = maxOf(l, it.safeInsetLeft); tp = maxOf(tp, it.safeInsetTop)
+                    rt = maxOf(rt, it.safeInsetRight); bt = maxOf(bt, it.safeInsetBottom)
+                }
+            }
+        }
+        val out = Rect(maxOf(r.left + l, vis.left), maxOf(r.top + tp, vis.top), minOf(r.right - rt, vis.right), minOf(r.bottom - bt, vis.bottom))
+        // finestra o inset incoerenti (valori vuoti/negativi): si ripiega sull'area visibile
+        return if (out.width() < px(120) || out.height() < px(120)) vis else out
+    }
+
+    /** Se mentre il menu è aperto la finestra cambia misura (piega del foldable, multi-finestra, tastiera) il menu si ricalcola. */
+    private fun watchWindow(anchor: View) {
+        val root = anchor.rootView
+        menuRootWatch?.let { (v, l) -> v.removeOnLayoutChangeListener(l) }
+        val w0 = root.width; val h0 = root.height
+        val l = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, left: Int, top: Int, right: Int, bottom: Int,
+                                        oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int) {
+                if (menuPw != null && (right - left != w0 || bottom - top != h0)) {
+                    v.removeOnLayoutChangeListener(this)
+                    menuRootWatch = null
+                    v.post { relayoutPopup() }
+                }
+            }
+        }
+        root.addOnLayoutChangeListener(l)
+        menuRootWatch = root to l
     }
 
     /**
@@ -229,6 +306,7 @@ class UiKit(val a: Activity) {
         pw.setOnDismissListener(null)
         try { pw.dismiss() } catch (_: Exception) {}
         menuPw = null
+        menuRootWatch?.let { (v, l) -> v.removeOnLayoutChangeListener(l) }; menuRootWatch = null
         var done = false
         val reopen = Runnable {
             if (done) return@Runnable

@@ -371,6 +371,7 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         arrange()
         kit.relayoutPopup()        // menu aperto: si ricalcolano altezza, larghezza e posizione per il nuovo orientamento
+        kit.relayoutDialogs()      // schede/dialoghi aperti: si ridimensionano per il nuovo orientamento
     }
 
     // ------------------------------------------------------------------ viste: creazione

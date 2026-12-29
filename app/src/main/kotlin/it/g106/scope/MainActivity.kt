@@ -164,6 +164,19 @@ class MainActivity : Activity() {
     private var logbookInst: LogbookUi? = null
     private val logbook: LogbookUi get() = logbookInst ?: LogbookUi(this, kit, logHost, lang).also { logbookInst = it }
 
+    // FT8: sessione tracciata in memoria + unione dei QSO scaricati nel Logbook (moduli isolati: Ft8SessionUi, Ft8MergeUi)
+    private val ft8Track by lazy { Ft8SessionUi(this, kit, lang, prefs, { log(it) }, { toast(it) }) }
+    private val ft8Merge by lazy {
+        Ft8MergeUi(this, kit, lang, object : Ft8MergeUi.Host {
+            override fun existing() = logbook.allQsos()
+            override fun targetTitle() = logbook.todayTitle()
+            override fun roleLabel() = logbook.roleNow()
+            override fun add(drafts: List<g106.core.QsoDraft>) = logbook.addImported(drafts)
+            override fun log(text: String) = this@MainActivity.log(text)
+            override fun toast(text: String) = this@MainActivity.toast(text)
+        })
+    }
+
     private val steps = listOf(10, 50, 100, 500, 1000, 5000)
     private val prefs by lazy { getSharedPreferences("g106scope", MODE_PRIVATE) }
     /** Lingua dell'app (Italiano / English), cambiabile dal menu senza riavviare e senza toccare il collegamento USB. */
@@ -476,6 +489,7 @@ class MainActivity : Activity() {
         val infoRow = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             addView(msgView.free(), lp(0, WRAP, 1f, r = gap)); addView(hintView.free(), lp(WRAP, WRAP, r = gap))
+            addView(ft8Track.chip.free(), lp(WRAP, h(if (compact) 30 else 34), r = gap))
             addView(logbook.quickButton.free(), lp(h(64), h(if (compact) 30 else 34)))
         }
 
@@ -972,6 +986,7 @@ class MainActivity : Activity() {
         if (tx && !wasTx) logbook.onTxStart()
         wasTx = tx
         logbook.tick()
+        ft8Track.tick(logHost.dialHz(), tx)
     }
 
     // ------------------------------------------------------------------ USB e collegamento
@@ -1374,6 +1389,7 @@ class MainActivity : Activity() {
             val json = File(dir, "g106-ft8-$stamp.json").apply { writeText(Ft8Log.toJson(j), Charsets.UTF_8) }
             val adi = File(dir, "g106-ft8-$stamp.adi").apply { writeText(adif.text, Charsets.UTF_8) }
             lastFiles = listOf(adi, json); downloaded = j.records.size
+            ft8Merge.capture(j)                       // solo memorizza il giornale per la proposta di unione nel Logbook
             buildString {
                 append(s(R.string.dl_count, j.records.size))
                 if (adif.missing > 0) append("\n").append(s(R.string.dl_missing, adif.missing))
@@ -1438,6 +1454,7 @@ class MainActivity : Activity() {
                 .button(s(R.string.btn_ok), kit.amber, kit.dark).show()
             return
         }
+        ft8Merge.offer()                              // proposta di unione nel Logbook (non cambia il salvataggio dei file)
         ft8Say(s(R.string.dl_saving, message), kit.cyan)
         val tree = savedTree()
         if (tree != null) { saveToTree(tree, lastFiles); return }

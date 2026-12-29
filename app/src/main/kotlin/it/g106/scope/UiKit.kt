@@ -335,18 +335,21 @@ class UiKit(val a: Activity) {
         val body = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         /** Zona fissa sopra il contenuto scorrevole (es. le schede di "Controlli radio"). */
         val header = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
-        val scroll: ScrollView = if (tall) ScrollView(a) else CappedScroll(a, (screenH * 0.9f).toInt() - px(if (compact) 110 else 170))
+        val scroll: ScrollView = if (tall) ScrollView(a) else CappedScroll(a) { (screenH * 0.9f).toInt() - px(if (compact) 110 else 170) }
         private val footer = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
+        private val root = LinearLayout(a)
+        private val titleView = label(title, if (compact) 18f else 21f, titleColor, true)
+        private val subView: TextView? = subtitle?.let { label(it, 13f, dim) }
         private var buttons = 0
 
         init {
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-            val root = LinearLayout(a).apply {
+            root.apply {
                 orientation = LinearLayout.VERTICAL; background = rounded(card, 20, panelHi)
                 if (compact) setPadding(px(14), px(10), px(14), px(8)) else setPadding(px(18), px(16), px(18), px(14))
             }
-            root.addView(label(title, if (compact) 18f else 21f, titleColor, true))
-            if (subtitle != null && !compact) root.addView(label(subtitle, 13f, dim))
+            root.addView(titleView)
+            if (subView != null) { subView.visibility = if (compact) View.GONE else View.VISIBLE; root.addView(subView) }
             root.addView(header, lp(MATCH, WRAP))
             scroll.addView(body)
             root.addView(scroll, if (tall) lp(MATCH, 0, 1f, t = px(10)) else lp(MATCH, WRAP, t = px(10)))
@@ -354,9 +357,28 @@ class UiKit(val a: Activity) {
             dialog.setContentView(root)
             dialog.window?.let { w ->
                 w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                w.setLayout(minOf((screenW * 0.94f).toInt(), h(540)), if (tall) (screenH * 0.92f).toInt() else WRAP)
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             }
+            applySize()
+        }
+
+        /** Larghezza e altezza della finestra dal display ATTUALE (si richiama quando l'orientamento cambia a dialogo aperto). */
+        private fun applySize() {
+            dialog.window?.setLayout(minOf((screenW * 0.94f).toInt(), h(540)), if (tall) (screenH * 0.92f).toInt() else WRAP)
+        }
+
+        /**
+         * Il dialogo è aperto e lo schermo cambia (rotazione, foldable, multi-finestra): misure e spaziature si ricalcolano
+         * per il nuovo schermo, così la scheda non resta con la larghezza o l'altezza del vecchio orientamento.
+         */
+        fun relayout() {
+            if (compact) root.setPadding(px(14), px(10), px(14), px(8)) else root.setPadding(px(18), px(16), px(18), px(14))
+            titleView.textSize = if (compact) 18f else 21f
+            subView?.visibility = if (compact) View.GONE else View.VISIBLE
+            (footer.layoutParams as? LinearLayout.LayoutParams)?.topMargin = px(if (compact) 8 else 12)
+            for (i in 0 until footer.childCount) footer.getChildAt(i).layoutParams?.height = h(if (compact) 44 else 52)
+            applySize()
+            scroll.requestLayout(); root.requestLayout()
         }
 
         fun add(v: View, params: LinearLayout.LayoutParams = lp(MATCH, WRAP)): Card { body.addView(v, params); return this }
@@ -372,14 +394,26 @@ class UiKit(val a: Activity) {
         }
 
         fun onDismiss(f: () -> Unit): Card { dialog.setOnDismissListener { f() }; return this }
-        fun show(): Card { dialog.show(); return this }
+        fun show(): Card { openCards.add(this); dialog.show(); return this }
         fun dismiss() = dialog.dismiss()
     }
 
-    /** Scroll che non supera [maxH] (il contenuto lungo scorre, quello breve resta compatto). */
-    private class CappedScroll(ctx: Activity, private val maxH: Int) : ScrollView(ctx) {
+    private val openCards = ArrayList<Card>()
+
+    /** Da chiamare quando cambia la configurazione dello schermo: ridimensiona i dialoghi aperti per il nuovo schermo. */
+    fun relayoutDialogs() {
+        fun run() {
+            openCards.removeAll { !it.dialog.isShowing }
+            for (c in openCards.toList()) c.relayout()
+        }
+        run()
+        handler.postDelayed({ run() }, 250)      // le misure del display possono arrivare un attimo dopo la notifica
+    }
+
+    /** Scroll che non supera l'altezza data da [maxH] (il contenuto lungo scorre, quello breve resta compatto). */
+    private class CappedScroll(ctx: Activity, private val maxH: () -> Int) : ScrollView(ctx) {
         override fun onMeasure(w: Int, hSpec: Int) {
-            super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST))
+            super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxH(), View.MeasureSpec.AT_MOST))
         }
     }
 

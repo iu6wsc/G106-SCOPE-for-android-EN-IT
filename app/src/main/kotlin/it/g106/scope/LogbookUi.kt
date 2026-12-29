@@ -141,6 +141,25 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             s(if (lb.txTrigger) R.string.on_label else R.string.off_label), n)
     }
 
+    // ================================================================== UNIONE QSO FT8 (solo aggiunte, usate da Ft8MergeUi)
+    /** Tutti i QSO di tutte le operazioni (copia per riconoscere i doppioni). */
+    fun allQsos(): List<Qso> = lb.operations.flatMap { it.qsos }
+
+    /** Nome dell'operazione odierna nella lingua scelta (si crea da sola al primo QSO, come sempre). */
+    fun todayTitle(): String = lb.current(now())?.let { opTitle(it) } ?: s(R.string.lb_op_name, Logbook.dayOf(now()))
+
+    /** Ruolo con cui verrebbe salvato un QSO adesso (Mia attivazione / Hunter). */
+    fun roleNow(): String = roleLabel(if (lb.activation) QsoRole.ACTIVATION else QsoRole.HUNTER)
+
+    /** Aggiunge QSO importati all'operazione odierna con le stesse regole di un QSO a mano. Niente auto self-spot. Ritorna quanti. */
+    fun addImported(drafts: List<QsoDraft>): Int {
+        if (drafts.isEmpty()) return 0
+        for (d in drafts) lb.save(now(), d)
+        persist()
+        changed()
+        return drafts.size
+    }
+
     // ================================================================== PANNELLO RAPIDO
     val panel = LinearLayout(a)
     /** Tastino discreto per aprire a mano il log rapido (va nella riga sotto lo scope). */

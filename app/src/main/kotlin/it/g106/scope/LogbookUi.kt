@@ -60,6 +60,8 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         fun dxOn(): Boolean
         fun toast(text: String)
         fun log(text: String)
+        /** Il «Mio nominativo» è stato modificato: chi mostra gli spot deve rifare il filtro (default: niente). */
+        fun ownCallChanged() {}
     }
 
     private fun s(id: Int): String = lang.s(id)
@@ -141,6 +143,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             s(if (lb.txTrigger) R.string.on_label else R.string.off_label), n)
     }
 
+    /** «Mio nominativo» configurato nel menu (già pulito: maiuscolo, solo lettere/cifre/«/»). Serve a non mostrare i propri spot. */
+    fun myCall(): String = lb.myCall
+
     // ================================================================== UNIONE QSO FT8 (solo aggiunte, usate da Ft8MergeUi)
     /** Tutti i QSO di tutte le operazioni (copia per riconoscere i doppioni). */
     fun allQsos(): List<Qso> = lb.operations.flatMap { it.qsos }
@@ -179,8 +184,9 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
 
     private var quickOpen = false
     private var quickSpot: Spot? = null
-    private var suggestion = false
     private var settingText = false
+    private lateinit var callField: SuggestedField
+    private lateinit var refField: SuggestedField
     private var modeOverride: ModeSel? = null
     private var rstSent = "59"
     private var rstRcvd = "59"
@@ -194,6 +200,68 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     private var nameBusy = false
     private val nameDebounce = Runnable { syncName() }
     private val sized = ArrayList<Triple<View, Int, Int>>()
+
+    /**
+     * Campo precompilato da uno spot (nominativo, referenza). [isSuggested] è vero finché il valore è quello proposto:
+     * si azzera quando l'utente lo conferma (tasto Fatto) o inizia a scrivere. Alla prima modifica da tastiera il valore
+     * suggerito sparisce del tutto e resta solo ciò che l'utente ha digitato (mai «IU6WSC» + «X» = «IU6WSCX»);
+     * anche un Backspace su un valore suggerito lo svuota per intero. Le impostazioni da codice ([set]) non contano.
+     */
+    private inner class SuggestedField(val edit: EditText) {
+        var isSuggested = false
+            private set
+        private var proposed = ""
+        private var userEdit = false
+        private var typed = ""
+
+        init {
+            // registrato per primo: gli altri ascoltatori del campo vedono già il testo corretto
+            edit.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                    userEdit = isSuggested && !settingText
+                }
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (!userEdit) return
+                    typed = if (count > 0 && s != null) s.subSequence(start, start + count).toString() else ""
+                }
+                override fun afterTextChanged(e: Editable?) {
+                    if (!userEdit || e == null) return
+                    userEdit = false
+                    val t = e.toString()
+                    // solo ciò che l'utente ha scritto; se la tastiera ha riscritto tutta la parola, si toglie il valore suggerito
+                    val user = Spots.replaceSuggested(proposed, t, typed)
+                    isSuggested = false
+                    edit.setTextColor(kit.text)
+                    if (user != t) {
+                        settingText = true
+                        try { edit.setText(user); edit.setSelection(user.length) } finally { settingText = false }
+                    }
+                }
+            })
+            // il tocco seleziona il valore suggerito: è chiaro che si sta per sostituirlo (il testo però viene svuotato comunque)
+            edit.setOnTouchListener { _, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_UP && isSuggested) edit.post { if (isSuggested) edit.selectAll() }
+                false
+            }
+            edit.setOnEditorActionListener { _, _, _ -> accept(); false }
+        }
+
+        /** Imposta il valore da codice. [suggested]: è una proposta dello spot (grigia) e non ancora confermata. */
+        fun set(text: String, suggested: Boolean) {
+            settingText = true
+            try { edit.setText(text) } finally { settingText = false }
+            proposed = text; userEdit = false; typed = ""
+            isSuggested = suggested && text.isNotEmpty()
+            edit.setTextColor(if (isSuggested) kit.dim else kit.text)
+        }
+
+        /** L'utente accetta il valore proposto così com'è. */
+        fun accept() {
+            if (!isSuggested) return
+            isSuggested = false
+            edit.setTextColor(kit.text)
+        }
+    }
 
     init { buildPanel() }
 
@@ -216,19 +284,15 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         styleEdit(refEdit, s(R.string.lb_hint_ref), 13f).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
-        // il nominativo suggerito resta grigio finché non lo si tocca: il primo tocco lo seleziona, così si può riscrivere o correggere
-        callEdit.setOnTouchListener { _, ev ->
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN && suggestion) {
-                suggestion = false; callEdit.setTextColor(kit.text); callEdit.post { callEdit.selectAll() }
-            }
-            false
-        }
+        // nominativo e referenza proposti da uno spot restano grigi (isSuggested) finché non si conferma o si scrive:
+        // il primo carattere sostituisce del tutto il valore proposto
+        callField = SuggestedField(callEdit)
+        refField = SuggestedField(refEdit)
         callEdit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (settingText) return
-                if (suggestion) { suggestion = false; callEdit.setTextColor(kit.text) }
                 updateDupe()
                 // il nome si cerca quando ci si ferma di scrivere, non a ogni tasto
                 callEdit.removeCallbacks(nameDebounce); callEdit.postDelayed(nameDebounce, 700)
@@ -451,19 +515,14 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
         infoView.setTextColor(if (hz <= 0) kit.amber else kit.dim)
     }
 
-    private fun setCall(text: String, asSuggestion: Boolean) {
-        settingText = true
-        callEdit.setText(text)
-        settingText = false
-        suggestion = asSuggestion
-        callEdit.setTextColor(if (asSuggestion) kit.dim else kit.text)
-    }
+    /** Spot su cui è la radio, da proporre nel pannello: mai il proprio nominativo (l'elenco mostrato è già filtrato, qui si ricontrolla). */
+    private fun spotToSuggest(): Spot? = host.spotAtDial()?.takeUnless { Spots.isOwn(it.call, lb.myCall) }
 
     private fun openQuick(spot: Spot?, focusCall: Boolean) {
         if (quickOpen) { if (focusCall) focusCallField(); return }   // mai due pannelli: se è già aperto non si tocca
         quickSpot = spot; modeOverride = null; rstTouched = false; rstTarget = 0
-        setCall(spot?.call ?: "", spot != null)
-        settingText = true; refEdit.setText(spot?.ref ?: ""); settingText = false
+        callField.set(spot?.call ?: "", spot != null)
+        refField.set(spot?.ref ?: "", spot != null)
         shownKind = LogModes.rstKind(currentMode())
         rstSent = shownKind.default; rstRcvd = shownKind.default
         applyKind(); updateBoxes()
@@ -494,12 +553,12 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
     }
 
     /** Tastino «＋ Log»: apre il pannello (se la radio è su uno spot lo propone in grigio, altrimenti nominativo da scrivere). */
-    private fun openManual() = openQuick(host.spotAtDial(), focusCall = true)
+    private fun openManual() = openQuick(spotToSuggest(), focusCall = true)
 
     /** La radio è passata da RX a TX: con «TX trigger» attivo e la radio su uno spot si apre il pannello (una sola volta). */
     fun onTxStart() {
         if (!lb.txTrigger || quickOpen) return
-        val spot = host.spotAtDial() ?: return
+        val spot = spotToSuggest() ?: return
         openQuick(spot, focusCall = false)
     }
 
@@ -659,6 +718,7 @@ class LogbookUi(private val a: Activity, private val kit: UiKit, private val hos
             }
             card.add(labeled(s(R.string.lb_mycall_l), field(s(R.string.lb_mycall_h), lb.myCall, true) {
                 lb.myCall = Logbook.cleanCall(it); dirty = true
+                host.ownCallChanged()          // gli spot mostrati si rifiltrano subito (l'auto self-spot legge lb.myCall da sé)
             }), kit.lp(kit.MATCH, kit.WRAP, t = px(12)))
 
             section(card, s(R.string.lb_names_t), s(R.string.lb_names_h))

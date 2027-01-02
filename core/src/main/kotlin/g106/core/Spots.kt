@@ -125,6 +125,48 @@ object Spots {
     private fun validCall(c: String) = c.length in 3..15 && c.all { it.isLetterOrDigit() || it == '/' } &&
         c.any { it.isDigit() } && c.any { it.isLetter() }
 
+    // ------------------------------------------------------------------ proprio nominativo (solo visualizzazione)
+    /**
+     * Chiave per riconoscere la propria stazione: trim + maiuscolo, solo lettere/cifre/«/», poi parte base
+     * ([baseCall]: toglie /P, /M, /QRP…, prefissi di paese e cifre di distretto). Vuota se il nominativo non è valido
+     * (campo non compilato o sbagliato): in quel caso non si filtra niente.
+     */
+    fun ownKey(call: String): String {
+        val c = call.trim().uppercase().filter { (it in 'A'..'Z') || (it in '0'..'9') || it == '/' }
+        if (!validCall(c)) return ""
+        return baseCall(c)
+    }
+
+    /**
+     * Sostituzione pulita di un valore suggerito: dopo la PRIMA modifica da tastiera su un campo precompilato ([proposed]),
+     * il testo del campo è [newText] e i caratteri appena inseriti sono [typed] (vuoti se è stata una cancellazione).
+     * Ritorna ciò che deve restare nel campo: solo l'input dell'utente, mai «IU6WSC» + «X». Se la tastiera ha riscritto
+     * l'intera parola (valore suggerito + carattere, o carattere + valore suggerito) il valore suggerito si toglie.
+     */
+    fun replaceSuggested(proposed: String, newText: String, typed: String): String = when {
+        newText.isEmpty() -> ""
+        proposed.isNotEmpty() && newText.length > proposed.length && newText.startsWith(proposed) -> newText.substring(proposed.length)
+        proposed.isNotEmpty() && newText.length > proposed.length && newText.endsWith(proposed) -> newText.substring(0, newText.length - proposed.length)
+        else -> typed
+    }
+
+    /** true se [spotCall] è la stessa stazione di [myCall] (anche con /P, /M, prefisso di paese…). Mai vero se [myCall] non è valido. */
+    fun isOwn(spotCall: String, myCall: String): Boolean {
+        val mine = ownKey(myCall)
+        return mine.isNotEmpty() && ownKey(spotCall) == mine
+    }
+
+    /**
+     * Toglie dall'elenco gli spot della propria stazione. Serve SOLO per ciò che si mostra (waterfall, aggancio,
+     * suggerimenti/precompilazione): l'invio del self-spot non passa da qui e non ne dipende.
+     * Senza nominativo valido l'elenco resta identico (stessa istanza).
+     */
+    fun withoutOwn(spots: List<Spot>, myCall: String): List<Spot> {
+        val mine = ownKey(myCall)
+        if (mine.isEmpty() || spots.isEmpty()) return spots
+        return spots.filter { ownKey(it.call) != mine }
+    }
+
     // ------------------------------------------------------------------ tempo
     private val DATE = Regex("(\\d{4})-(\\d{2})-(\\d{2})")
     private val TIME = Regex("(\\d{2}):?(\\d{2})(?::?(\\d{2}))?")

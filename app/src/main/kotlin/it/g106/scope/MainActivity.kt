@@ -160,6 +160,7 @@ class MainActivity : Activity() {
         override fun dxOn() = this@MainActivity.dxOn
         override fun toast(text: String) = this@MainActivity.toast(text)
         override fun log(text: String) = this@MainActivity.log(text)
+        override fun ownCallChanged() = recomputeSpots()
     }
     private var logbookInst: LogbookUi? = null
     private val logbook: LogbookUi get() = logbookInst ?: LogbookUi(this, kit, logHost, lang).also { logbookInst = it }
@@ -598,7 +599,11 @@ class MainActivity : Activity() {
     /** Ricalcola gli spot da mostrare (tipo ed età) e li passa allo scope. Solo thread UI. */
     private fun recomputeSpots() {
         dxVisAt = monotonic()
-        scope.spots = if (dxOn) Spots.visible(feed.snapshot(), dxFilter, dxAgeMin * 60L, System.currentTimeMillis() / 1000) else emptyList()
+        // i propri spot (dal «Mio nominativo» del Logbook) non si mostrano né si agganciano né si propongono: vale solo qui,
+        // l'invio del self-spot non passa da questa lista
+        scope.spots = if (dxOn) Spots.withoutOwn(
+            Spots.visible(feed.snapshot(), dxFilter, dxAgeMin * 60L, System.currentTimeMillis() / 1000), logbook.myCall()
+        ) else emptyList()
         refreshDxStatus()
         // la mancanza di rete si segnala una volta sola, e solo se non c'è nulla da mostrare
         val st = if (dxOn) feed.statuses() else emptyList()
